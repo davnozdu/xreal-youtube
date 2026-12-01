@@ -1,0 +1,10 @@
+# Container Station / docker compose: the YouTube service for the glasses.
+services:
+  xreal-youtube:
+    image: ghcr.io/davnozdu/xreal-youtube:latest
+    container_name: xreal-youtube
+    restart: unless-stopped
+    ports:
+      - "27200:27200"
+    volumes:
+      - /share/CACHEDEV3_DATA/xreal-youtube/data:/data   # sign-in (YouTube tokens) and thumbnail cache

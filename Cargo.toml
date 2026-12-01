@@ -1,0 +1,28 @@
+[package]
+name = "xreal-youtube"
+version = "0.1.0"
+edition = "2024"
+description = "Headless YouTube service for the XREAL glasses, built on the Stream Tube api module"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json", "socks-proxy"] }
+url = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+parking_lot = "0.12"
+sha2 = "0.11"
+sha1 = "0.11"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+dirs = "6"
+rand = "0.9"
+rquickjs = "0.14"
+tiny_http = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

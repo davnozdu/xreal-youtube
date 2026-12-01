@@ -1,0 +1,517 @@
+//! xreal-youtube: a headless YouTube service for the XREAL glasses.
+//!
+//! The YouTube side (sign-in via youtube.com/activate, feeds, stream URLs with the
+//! JavaScript challenges solved in QuickJS) is Stream Tube's api module
+//! (github.com/Avaneesh-Inamdar/Stream-Tube-Desktop, MIT, see src/api/UPSTREAM). This file
+//! is the part for the glasses: a small HTTP server answering in the same XML shape the
+//! glasses' Plex client already reads, thumbnails resized for the cards, and a proxy for
+//! the media so the glasses never talk to googlevideo directly.
+mod api;
+mod downloads;
+mod feed;
+mod i18n;
+mod links;
+mod perf;
+mod player;
+mod store;
+
+use api::types::{Item, VideoItem};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tiny_http::{Header, Request, Response, Server, StatusCode};
+
+// ------------------------------------------------------------------ helpers
+
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\n' | '\r' | '\t' => o.push(' '),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+}
+
+fn xml(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_data(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{body}").into_bytes())
+        .with_header(header("Content-Type", "application/xml; charset=utf-8"))
+}
+
+fn error(code: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    xml(format!("<Error message=\"{}\"/>", esc(msg))).with_status_code(StatusCode(code))
+}
+
+fn query(url: &str) -> HashMap<String, String> {
+    url.split_once('?')
+        .map(|(_, q)| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+        .unwrap_or_default()
+}
+
+fn thumb_url(u: &str) -> String {
+    if u.is_empty() { String::new() } else { format!("/thumb?u={}", enc(u)) }
+}
+
+// ------------------------------------------------------------------- items
+
+fn video_xml(v: &VideoItem, progress: Option<f64>) -> String {
+    let dur_ms = v.duration_secs.unwrap_or(0) * 1000;
+    let mut sub = Vec::new();
+    if let Some(p) = &v.published_text { sub.push(p.clone()); }
+    if let Some(p) = &v.views_text { sub.push(p.clone()); }
+    let offset = progress.map(|s| (s * 1000.0) as u64).unwrap_or(0);
+    format!(
+        "<Video type=\"video\" ratingKey=\"{}\" title=\"{}\" grandparentTitle=\"{}\" channelId=\"{}\" duration=\"{}\" viewOffset=\"{}\" thumb=\"{}\" summary=\"{}\" live=\"{}\"/>\n",
+        esc(&v.id), esc(&v.title), esc(&v.channel_name), esc(v.channel_id.as_deref().unwrap_or("")), dur_ms, offset,
+        esc(&thumb_url(&v.thumbnail)), esc(&sub.join(" · ")), v.is_live as u8
+    )
+}
+
+fn item_xml(it: &Item) -> String {
+    match it {
+        Item::Video(v) => video_xml(v, None),
+        Item::Channel(c) => format!(
+            "<Directory type=\"channel\" key=\"/channel?id={}\" title=\"{}\" thumb=\"{}\" summary=\"{}\"/>\n",
+            enc(&c.id), esc(&c.name), esc(&thumb_url(c.avatar.as_deref().unwrap_or(""))),
+            esc(c.subscribers_text.as_deref().unwrap_or(""))
+        ),
+        Item::Playlist(p) => format!(
+            "<Directory type=\"playlist\" key=\"/playlist?id={}\" title=\"{}\" thumb=\"{}\" summary=\"{}\"/>\n",
+            enc(&p.id), esc(&p.title), esc(&thumb_url(p.thumbnail.as_deref().unwrap_or(""))),
+            esc(p.video_count_text.as_deref().unwrap_or(""))
+        ),
+    }
+}
+
+static NEXT_MAP: once_map::Map = once_map::Map::new();
+mod once_map {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    pub struct Map(Mutex<Option<HashMap<String, String>>>);
+    impl Map {
+        pub const fn new() -> Self { Map(Mutex::new(None)) }
+        pub fn lock(&self) -> MapGuard<'_> { MapGuard(self.0.lock()) }
+    }
+    pub struct MapGuard<'a>(parking_lot::MutexGuard<'a, Option<HashMap<String, String>>>);
+    impl MapGuard<'_> {
+        pub fn get(&mut self, k: &str) -> Option<&String> { self.0.get_or_insert_with(HashMap::new).get(k) }
+        pub fn insert(&mut self, k: String, v: String) {
+            let m = self.0.get_or_insert_with(HashMap::new);
+            if m.len() > 2000 { m.clear(); }
+            m.insert(k, v);
+        }
+    }
+}
+
+fn container(items: &str, count: usize, next: Option<String>, path: &str) -> String {
+    let next = next.map(|t| {
+        use sha2::Digest;
+        let d = sha2::Sha256::digest(t.as_bytes());
+        let key = format!("{:016x}", u64::from_be_bytes(d[..8].try_into().unwrap()));
+        NEXT_MAP.lock().insert(key.clone(), t);
+        key
+    });
+    let more = next.map(|k| format!(" next=\"{}?next={}\"", esc(path.split('?').next().unwrap_or(path)), k)).unwrap_or_default();
+    format!("<MediaContainer size=\"{count}\"{more}>\n{items}</MediaContainer>\n")
+}
+
+fn page_xml(page: api::types::Page, path: &str) -> String {
+    let items: String = page.items.iter().filter(|i| !matches!(i, Item::Video(v) if v.is_short)).map(item_xml).collect();
+    container(&items, page.items.len(), page.continuation, path)
+}
+
+// ---------------------------------------------------------------- sign-in
+
+static LOGIN: Mutex<Option<(api::auth::DeviceCode, Instant)>> = Mutex::new(None);
+
+fn signin_start() -> Result<String, String> {
+    let dc = api::auth::start_login().map_err(|e| e.to_string())?;
+    let s = format!("<Signin code=\"{}\" url=\"youtube.com/activate\" expires=\"{}\"/>\n", esc(&dc.user_code), dc.expires_in);
+    *LOGIN.lock() = Some((dc, Instant::now()));
+    Ok(s)
+}
+
+fn signin_poll() -> String {
+    if api::auth::signed_in() {
+        let name = api::auth::account().map(|a| a.name).unwrap_or_default();
+        return format!("<Signin state=\"done\" account=\"{}\"/>\n", esc(&name));
+    }
+    let pending = LOGIN.lock().clone();
+    let Some((dc, at)) = pending else { return "<Signin state=\"none\"/>\n".into() };
+    if at.elapsed() > Duration::from_secs(dc.expires_in) {
+        *LOGIN.lock() = None;
+        return "<Signin state=\"expired\"/>\n".into();
+    }
+    match api::auth::poll_login(&dc) {
+        Ok(api::auth::PollResult::Approved(grant)) => {
+            let acc = grant.activate();
+            *LOGIN.lock() = None;
+            eprintln!("signed in as {}", acc.name);
+            format!("<Signin state=\"done\" account=\"{}\"/>\n", esc(&acc.name))
+        }
+        Ok(_) => "<Signin state=\"pending\"/>\n".into(),
+        Err(e) => format!("<Signin state=\"pending\" error=\"{}\"/>\n", esc(&e.to_string())),
+    }
+}
+
+// ------------------------------------------------------------------ thumbs
+
+fn thumb(u: &str, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    use sha2::Digest;
+    let dir = store::data_dir().join("thumbs");
+    let _ = std::fs::create_dir_all(&dir);
+    let d = sha2::Sha256::digest(format!("{u}@{w}x{h}").as_bytes());
+    let file = dir.join(format!("{:016x}.jpg", u64::from_be_bytes(d[..8].try_into().unwrap())));
+    if let Ok(b) = std::fs::read(&file) { return Ok(b); }
+    let url = if u.starts_with("//") { format!("https:{u}") } else { u.to_string() };
+    let mut resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    resp.body_mut().as_reader().take(8 << 20).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let img = image::load_from_memory(&raw).map_err(|e| e.to_string())?;
+    let img = img.resize_to_fill(w, h, image::imageops::FilterType::Triangle);
+    let mut out = Vec::new();
+    img.to_rgb8().write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
+    let _ = std::fs::write(&file, &out);
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ media
+
+#[derive(Clone)]
+struct Media {
+    url: String,
+    len: Option<u64>,
+    mime: String,
+}
+
+static MEDIA: Mutex<Option<HashMap<String, (Media, Instant)>>> = Mutex::new(None);
+
+fn media_token(m: Media) -> String {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(m.url.as_bytes());
+    let key = format!("{:016x}", u64::from_be_bytes(d[..8].try_into().unwrap()));
+    let mut g = MEDIA.lock();
+    let map = g.get_or_insert_with(HashMap::new);
+    map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(6 * 3600));
+    map.insert(key.clone(), (m, Instant::now()));
+    key
+}
+
+/// what the glasses play: H.264 up to 1080p (their hardware decoder) + AAC
+fn play(id: &str) -> Result<String, String> {
+    let info = api::streams::get_streams(id).map_err(|e| e.to_string())?;
+    let video = info.video.iter()
+        .filter(|f| api::streams::is_avc(&f.codecs) && f.height <= 1080 && !api::streams::is_hdr_codecs(&f.codecs))
+        .max_by_key(|f| (f.height, f.fps.min(30), f.bitrate));
+    let audio = info.audio.iter()
+        .filter(|f| f.codecs.contains("mp4a"))
+        .max_by_key(|f| (f.audio_default as u8, f.bitrate));
+    let muxed = info.muxed.iter().filter(|f| api::streams::is_avc(&f.codecs)).max_by_key(|f| f.height);
+    let tok = |f: &api::types::StreamFormat| media_token(Media { url: f.url.clone(), len: f.content_length, mime: f.mime.clone() });
+    let (v, a, h) = match (video, audio, muxed) {
+        (Some(v), Some(a), _) => (tok(v), tok(a), v.height),
+        (_, _, Some(m)) => (tok(m), String::new(), m.height),
+        _ => match info.hls_url.as_deref() {
+            Some(hls) => {
+                let key = media_token(Media { url: hls.to_string(), len: None, mime: "hls".into() });
+                eprintln!("play {id}: HLS via {}", info.source);
+                return Ok(format!("<Play title=\"{}\" channel=\"{}\" video=\"/hls/{key}.m3u8\" audio=\"\" duration=\"{}\"/>\n",
+                                  esc(&info.title), esc(&info.author), info.length_secs * 1000));
+            }
+            None => return Err("no playable H.264 stream".into()),
+        },
+    };
+    eprintln!("play {id}: {}p via {}", h, info.source);
+    Ok(format!(
+        "<Play title=\"{}\" channel=\"{}\" video=\"/media/{}\" audio=\"{}\" height=\"{}\" duration=\"{}\"/>\n",
+        esc(&info.title), esc(&info.author), v, if a.is_empty() { String::new() } else { format!("/media/{a}") }, h, info.length_secs * 1000
+    ))
+}
+
+/// googlevideo answers fast only for bounded ranges: fetch in 4 MiB steps
+fn serve_media(req: Request, key: &str) {
+    let media = MEDIA.lock().as_ref().and_then(|m| m.get(key).map(|(m, _)| m.clone()));
+    let Some(m) = media else { let _ = req.respond(error(404, "unknown media")); return };
+    let len = match m.len {
+        Some(l) => l,
+        None => {
+            // HEAD-like probe for the length
+            match ureq::get(&format!("{}&range=0-0", m.url)).call() {
+                Ok(r) => r.headers().get("content-range").and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit('/').next()).and_then(|v| v.parse().ok()).unwrap_or(0),
+                Err(_) => 0,
+            }
+        }
+    };
+    let range = req.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str().to_string());
+    let (start, end) = range.as_deref().and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|r| r.split_once('-'))
+        .map(|(a, b)| (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().ok().unwrap_or(len.saturating_sub(1))))
+        .unwrap_or((0, len.saturating_sub(1)));
+    if len == 0 || start >= len {
+        let _ = req.respond(Response::empty(416));
+        return;
+    }
+    let end = end.min(len - 1);
+    let body_len = end - start + 1;
+    let status = if range.is_some() { 206 } else { 200 };
+    let mut headers = vec![
+        header("Content-Type", &m.mime.split(';').next().unwrap_or("application/octet-stream")),
+        header("Accept-Ranges", "bytes"),
+    ];
+    if status == 206 { headers.push(header("Content-Range", &format!("bytes {start}-{end}/{len}"))); }
+    let (r, w) = std::io::pipe().expect("pipe");
+    let url = m.url.clone();
+    std::thread::spawn(move || {
+        let mut w = w;
+        let mut pos = start;
+        const STEP: u64 = 4 << 20;
+        while pos <= end {
+            let to = (pos + STEP - 1).min(end);
+            let ok = ureq::get(&format!("{url}&range={pos}-{to}")).call().ok().and_then(|mut resp| {
+                let mut reader = resp.body_mut().with_config().limit(STEP + 1024).reader();
+                std::io::copy(&mut reader, &mut w).ok()
+            });
+            match ok {
+                Some(n) if n > 0 => pos += n,
+                _ => break,
+            }
+        }
+    });
+    let resp = Response::new(StatusCode(status), headers, r, Some(body_len as usize), None);
+    let _ = req.respond(resp);
+}
+
+/// YouTube's HLS master for the glasses: the best H.264 variant up to 1080p and its AAC
+/// audio rendition only; every playlist and segment goes through this server, so the
+/// glasses never need the address YouTube bound the URLs to.
+fn hls_master(key: &str) -> Result<String, String> {
+    let media = MEDIA.lock().as_ref().and_then(|m| m.get(key).map(|(m, _)| m.clone())).ok_or("unknown media")?;
+    let text = ureq::get(&media.url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let lines: Vec<&str> = text.lines().collect();
+    let attr = |l: &str, name: &str| -> Option<String> {
+        let i = l.find(&format!("{name}="))? + name.len() + 1;
+        let rest = &l[i..];
+        Some(if let Some(r) = rest.strip_prefix('"') { r.split('"').next()?.to_string() } else { rest.split(',').next()?.to_string() })
+    };
+    // pick the variant
+    let mut best: Option<(u32, u32, u64, usize)> = None;
+    for (i, l) in lines.iter().enumerate() {
+        if !l.starts_with("#EXT-X-STREAM-INF") { continue; }
+        let codecs = attr(l, "CODECS").unwrap_or_default();
+        if !codecs.contains("avc1") || !codecs.contains("mp4a.40.2") { continue; }
+        let h: u32 = attr(l, "RESOLUTION").and_then(|r| r.split('x').nth(1).and_then(|v| v.parse().ok())).unwrap_or(0);
+        let fps: u32 = attr(l, "FRAME-RATE").and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32).unwrap_or(30);
+        let bw: u64 = attr(l, "BANDWIDTH").and_then(|v| v.parse().ok()).unwrap_or(0);
+        if h > 1080 { continue; }
+        let cand = (h, fps.min(60), bw, i);
+        if best.map(|b| (cand.0, cand.1, cand.2) > (b.0, b.1, b.2)).unwrap_or(true) { best = Some(cand); }
+    }
+    let (_, _, _, vi) = best.ok_or("no H.264 variant")?;
+    let group = attr(lines[vi], "AUDIO");
+    let mut out = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    for l in &lines {
+        if l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g)) {
+            if let Some(uri) = attr(l, "URI") {
+                out += &l.replace(&uri, &format!("/hlsp?u={}", enc(&uri)));
+                out.push('\n');
+            }
+        }
+    }
+    out += lines[vi];
+    out.push('\n');
+    let uri = lines.get(vi + 1).ok_or("variant without URI")?;
+    out += &format!("/hlsp?u={}\n", enc(uri));
+    eprintln!("hls: {}", lines[vi]);
+    Ok(out)
+}
+
+fn absolute(base: &str, u: &str) -> String {
+    url::Url::parse(base).and_then(|b| b.join(u)).map(|x| x.to_string()).unwrap_or_else(|_| u.to_string())
+}
+
+/// a media playlist with its segments routed through /seg
+fn hls_playlist(u: &str) -> Result<String, String> {
+    if !u.contains(".googlevideo.com/") { return Err("not a YouTube playlist".into()); }
+    let text = ureq::get(u).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(16 << 20).read_to_string().map_err(|e| e.to_string())?;
+    let mut out = String::with_capacity(text.len() * 2);
+    for l in text.lines() {
+        if l.is_empty() { continue; }
+        if l.starts_with('#') {
+            if let Some(i) = l.find("URI=\"") {
+                let rest = &l[i + 5..];
+                let uri = rest.split('"').next().unwrap_or("");
+                out += &l.replace(uri, &format!("/seg?u={}", enc(&absolute(u, uri))));
+            } else {
+                out += l;
+            }
+        } else {
+            out += &format!("/seg?u={}", enc(&absolute(u, l)));
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn serve_segment(req: Request, u: &str) {
+    if !u.contains(".googlevideo.com/") {
+        let _ = req.respond(error(400, "not a YouTube segment"));
+        return;
+    }
+    match ureq::get(u).call() {
+        Ok(mut resp) => {
+            let len = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+            let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
+            let reader = resp.body_mut().with_config().limit(256 << 20).reader();
+            let mut buf = Vec::new();
+            let mut reader = reader;
+            if reader.read_to_end(&mut buf).is_err() {
+                let _ = req.respond(error(502, "segment"));
+                return;
+            }
+            let _ = len;
+            let _ = req.respond(Response::from_data(buf).with_header(header("Content-Type", &ctype)));
+        }
+        Err(e) => { let _ = req.respond(error(502, &e.to_string())); }
+    }
+}
+
+// ------------------------------------------------------------------ server
+
+fn handle(req: Request) {
+    let url = req.url().to_string();
+    let path = url.split('?').next().unwrap_or("").to_string();
+    let q = query(&url);
+    if let Some(key) = path.strip_prefix("/media/") {
+        serve_media(req, key);
+        return;
+    }
+    if path == "/seg" {
+        let u = q.get("u").cloned().unwrap_or_default();
+        serve_segment(req, &u);
+        return;
+    }
+    let mpegurl = |body: Result<String, String>| match body {
+        Ok(b) => Response::from_data(b.into_bytes()).with_header(header("Content-Type", "application/vnd.apple.mpegurl")),
+        Err(e) => error(502, &e),
+    };
+    if let Some(key) = path.strip_prefix("/hls/").and_then(|k| k.strip_suffix(".m3u8")) {
+        let _ = req.respond(mpegurl(hls_master(key)));
+        return;
+    }
+    if path == "/hlsp" {
+        let u = q.get("u").cloned().unwrap_or_default();
+        let _ = req.respond(mpegurl(hls_playlist(&u)));
+        return;
+    }
+    let next = q.get("next").and_then(|k| NEXT_MAP.lock().get(k).cloned());
+    let result: Result<String, String> = (|| {
+        Ok(match path.as_str() {
+            "/" | "/status" => format!(
+                "<Status signedIn=\"{}\" account=\"{}\"/>\n",
+                api::auth::signed_in() as u8,
+                esc(&api::auth::account().map(|a| a.name).unwrap_or_default())
+            ),
+            "/signin/start" => signin_start()?,
+            "/signin/poll" => signin_poll(),
+            "/signout" => { api::auth::sign_out(); "<Status signedIn=\"0\"/>\n".into() }
+            "/tabs" => {
+                let mut t = String::new();
+                if api::auth::signed_in() {
+                    for (title, key) in [("Home", "/home"), ("Subscriptions", "/subscriptions"), ("Liked", "/playlist?id=LL"),
+                                         ("Music", "/music"), ("History", "/history"), ("Playlists", "/playlists"),
+                                         ("Channels", "/channels")] {
+                        t += &format!("<Directory title=\"{title}\" key=\"{key}\"/>\n");
+                    }
+                } else {
+                    t += "<Directory title=\"Trending\" key=\"/search?q=trending\"/>\n";
+                }
+                format!("<MediaContainer>\n{t}</MediaContainer>\n")
+            }
+            "/home" => page_xml(match &next { Some(t) => api::auth::browse_continue(t), None => api::auth::home() }.map_err(|e| e.to_string())?, &url),
+            "/music" => page_xml(match &next { Some(t) => api::auth::music_continue(t), None => api::auth::music() }.map_err(|e| e.to_string())?, &url),
+            "/subscriptions" => page_xml(match &next { Some(t) => api::auth::browse_continue(t), None => api::auth::subscriptions_feed() }.map_err(|e| e.to_string())?, &url),
+            "/history" => {
+                let acc = api::history::Account::current().ok_or("not signed in")?;
+                let p = acc.page(next.as_deref()).map_err(|e| e.to_string())?;
+                let items: String = p.entries.iter().map(|e| video_xml(&e.video, e.progress.map(|p| p.seconds))).collect();
+                container(&items, p.entries.len(), p.continuation, &url)
+            }
+            "/playlists" => {
+                let lists = api::auth::my_playlists().map_err(|e| e.to_string())?;
+                let items: String = lists.iter().map(|p| item_xml(&Item::Playlist(p.clone()))).collect();
+                container(&items, lists.len(), None, &url)
+            }
+            "/channels" => {
+                let ch = api::auth::subscribed_channels().map_err(|e| e.to_string())?;
+                let items: String = ch.iter().map(|c| item_xml(&Item::Channel(c.clone()))).collect();
+                container(&items, ch.len(), None, &url)
+            }
+            "/playlist" => {
+                let id = q.get("id").ok_or("id")?;
+                let p = api::auth::playlist(id).map_err(|e| e.to_string())?;
+                let items: String = p.videos.iter().map(|v| video_xml(v, None)).collect();
+                container(&items, p.videos.len(), None, &url)
+            }
+            "/channel" => {
+                let id = q.get("id").ok_or("id")?;
+                let page = match &next {
+                    Some(t) => api::innertube::browse_continue(t).map_err(|e| e.to_string())?,
+                    None => api::innertube::channel(id, Some(feed::VIDEOS_TAB)).map_err(|e| e.to_string())?.page,
+                };
+                page_xml(page, &url)
+            }
+            "/search" => {
+                let qs = q.get("q").cloned().unwrap_or_default();
+                let page = match &next {
+                    Some(t) => api::innertube::search_continue(t),
+                    None => api::innertube::search(&qs, &Default::default()),
+                }.map_err(|e| e.to_string())?;
+                page_xml(page, &url)
+            }
+            p if p.starts_with("/play/") => play(&p[6..])?,
+            "/thumb" => return Err("binary".into()),
+            _ => return Err("not found".into()),
+        })
+    })();
+    if path == "/thumb" {
+        let u = q.get("u").cloned().unwrap_or_default();
+        let w = q.get("w").and_then(|v| v.parse().ok()).unwrap_or(320).clamp(16, 1280);
+        let h = q.get("h").and_then(|v| v.parse().ok()).unwrap_or(180).clamp(16, 1280);
+        let _ = match thumb(&u, w, h) {
+            Ok(b) => req.respond(Response::from_data(b).with_header(header("Content-Type", "image/jpeg"))),
+            Err(e) => req.respond(error(502, &e)),
+        };
+        return;
+    }
+    let _ = match result {
+        Ok(body) => req.respond(xml(body)),
+        Err(e) if e == "not found" => req.respond(error(404, &e)),
+        Err(e) => { eprintln!("{path}: {e}"); req.respond(error(500, &e)) }
+    };
+}
+
+fn main() {
+    store::init();
+    let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(27200u16);
+    let server = Arc::new(Server::http(("0.0.0.0", port)).expect("listen"));
+    eprintln!("xreal-youtube on :{port}, data {}", store::data_dir().display());
+    for req in server.incoming_requests() {
+        std::thread::spawn(move || handle(req));
+    }
+}

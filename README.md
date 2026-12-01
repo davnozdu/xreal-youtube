@@ -1,0 +1,34 @@
+# XREAL YouTube
+
+YouTube для очков XREAL One Pro без браузера и без Android: маленький сервис в Docker
+на NAS, очки рисуют свой интерфейс на кнопках (как клиент Plex, [xreal-plex](https://github.com/davnozdu/xreal-plex)).
+
+- Вход в аккаунт по коду на **youtube.com/activate**: очки показывают код, его вводят на телефоне.
+- Вкладки: Home (рекомендации), Subscriptions, Liked, Music, History, Playlists, Channels; поиск.
+- Видео: H.264 до 1080p + AAC (аппаратный декодер очков), HLS через этот сервис — очкам не нужен
+  прямой доступ к googlevideo (YouTube привязывает ссылки к адресу запросившего).
+- Превью уменьшаются на сервере под карточки (`/thumb?u=…&w=&h=`), кэш в `/data/thumbs`.
+
+## API (XML, как у Plex)
+
+| Путь | Что |
+|---|---|
+| `/status` | вошли ли, имя аккаунта |
+| `/signin/start`, `/signin/poll`, `/signout` | вход по коду |
+| `/tabs` | вкладки |
+| `/home`, `/subscriptions`, `/music`, `/history`, `/playlists`, `/channels` | ленты; `?next=` — следующая страница |
+| `/playlist?id=`, `/channel?id=`, `/search?q=` | плейлист, канал, поиск |
+| `/play/<id>` | `<Play video="/hls/….m3u8">` для плеера |
+| `/thumb?u=&w=&h=` | JPEG превью |
+
+## Установка
+
+`docker-compose.yml` в Container Station (порт 27200, данные `/data`). Образ
+`ghcr.io/davnozdu/xreal-youtube:latest` собирает GitHub Actions.
+
+## Откуда код YouTube
+
+`src/api` и вспомогательные модули — из [Stream Tube Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop)
+(MIT, © его автор, см. `LICENSE.streamtube`, коммит в `src/api/UPSTREAM`); UI-части заменены
+заглушками (`src/player.rs`, `src/links.rs`, `src/feed.rs`, `src/downloads.rs`). Сервер для очков —
+`src/main.rs`.
