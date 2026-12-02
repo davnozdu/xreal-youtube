@@ -80,6 +80,16 @@ fn query(url: &str) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+/// only YouTube's own hosts, over HTTPS: the service fetches what the client names
+fn allowed(u: &str, hosts: &[&str]) -> bool {
+    let Ok(url) = url::Url::parse(u) else { return false };
+    if url.scheme() != "https" { return false; }
+    let Some(host) = url.host_str() else { return false };
+    hosts.iter().any(|h| host == h.trim_start_matches('.') || (h.starts_with('.') && host.ends_with(h)))
+}
+const THUMB_HOSTS: &[&str] = &["i.ytimg.com", ".ytimg.com", ".ggpht.com", ".googleusercontent.com"];
+const MEDIA_HOSTS: &[&str] = &[".googlevideo.com"];
+
 fn thumb_url(u: &str) -> String {
     if u.is_empty() { String::new() } else { format!("/thumb?u={}", enc(u)) }
 }
@@ -196,6 +206,7 @@ fn thumb(u: &str, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let file = dir.join(format!("{:016x}.jpg", u64::from_be_bytes(d[..8].try_into().unwrap())));
     if let Ok(b) = std::fs::read(&file) { return Ok(b); }
     let url = if u.starts_with("//") { format!("https:{u}") } else { u.to_string() };
+    if !allowed(&url, THUMB_HOSTS) { return Err("not a YouTube image".into()); }
     let mut resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     resp.body_mut().as_reader().take(8 << 20).read_to_end(&mut raw).map_err(|e| e.to_string())?;
@@ -353,8 +364,12 @@ fn hls_master(key: &str) -> Result<String, String> {
         .filter(|l| l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g)))
         .collect();
     renditions.sort_by_key(|l| (attr(l, "DEFAULT").as_deref() != Some("YES")) as u8);
-    let audio_line: Option<&str> = renditions.iter().copied()
-        .find(|l| attr(l, "URI").is_some_and(|u| { let ok = alive(&u); if !ok { eprintln!("hls: audio gone: {}", attr(l, "NAME").unwrap_or_default()); } ok }));
+    let mut others: Vec<&str> = lines.iter().copied()
+        .filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO") && !renditions.contains(l))
+        .collect();
+    others.sort_by_key(|l| (attr(l, "DEFAULT").as_deref() != Some("YES")) as u8);
+    let audio_line: Option<&str> = renditions.iter().chain(others.iter()).copied()
+        .find(|l| attr(l, "URI").is_some_and(|u| { let ok = alive(&u); if !ok { eprintln!("hls: audio gone: {} {}", attr(l, "GROUP-ID").unwrap_or_default(), attr(l, "NAME").unwrap_or_default()); } ok }));
     if !attr(lines[vi], "CODECS").unwrap_or_default().contains("avc1") {
         // VP9 only: convert on the iGPU
         let audio = audio_line.and_then(|l| attr(l, "URI"));
@@ -365,8 +380,11 @@ fn hls_master(key: &str) -> Result<String, String> {
     let mut out = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     if let Some(l) = audio_line {
         if let Some(uri) = attr(l, "URI") {
-            let line = l.replace(&uri, &format!("{}/hlsp?u={}", prefix(), enc(&uri)))
+            let mut line = l.replace(&uri, &format!("{}/hlsp?u={}", prefix(), enc(&uri)))
                 .replace("DEFAULT=NO", "DEFAULT=YES");
+            if let (Some(g), Some(mine)) = (group.as_deref(), attr(l, "GROUP-ID")) {
+                if g != mine { line = line.replace(&format!("GROUP-ID=\"{mine}\""), &format!("GROUP-ID=\"{g}\"")); }
+            }
             out += &line;
             out.push('\n');
         }
@@ -401,6 +419,11 @@ fn tx_reaper() {
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(10));
         let mut g = TX.lock();
+        /* disk budget: a long video stops converting past 4 GB (about 1.5 h at 6 Mbit/s) */
+        let big = g.as_ref().is_some_and(|t| std::fs::read_dir(&t.dir).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum::<u64>() > (4u64 << 30)).unwrap_or(false));
+        if big {
+            if let Some(t) = g.as_mut() { let _ = t.child.kill(); eprintln!("tx {}: disk budget reached", t.key); }
+        }
         let idle = g.as_ref().is_some_and(|t| t.last.elapsed() > Duration::from_secs(60));
         if idle {
             if let Some(mut t) = g.take() {
@@ -487,7 +510,7 @@ fn absolute(base: &str, u: &str) -> String {
 
 /// a media playlist with its segments routed through /seg
 fn hls_playlist(u: &str) -> Result<String, String> {
-    if !u.contains(".googlevideo.com/") { return Err("not a YouTube playlist".into()); }
+    if !allowed(u, MEDIA_HOSTS) { return Err("not a YouTube playlist".into()); }
     let text = ureq::get(u).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(16 << 20).read_to_string().map_err(|e| e.to_string())?;
     let mut out = String::with_capacity(text.len() * 2);
     for l in text.lines() {
@@ -509,7 +532,7 @@ fn hls_playlist(u: &str) -> Result<String, String> {
 }
 
 fn serve_segment(req: Request, u: &str) {
-    if !u.contains(".googlevideo.com/") {
+    if !allowed(u, MEDIA_HOSTS) {
         let _ = req.respond(error(400, "not a YouTube segment"));
         return;
     }
@@ -517,15 +540,10 @@ fn serve_segment(req: Request, u: &str) {
         Ok(mut resp) => {
             let len = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
             let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
-            let reader = resp.body_mut().with_config().limit(256 << 20).reader();
-            let mut buf = Vec::new();
-            let mut reader = reader;
-            if reader.read_to_end(&mut buf).is_err() {
-                let _ = req.respond(error(502, "segment"));
-                return;
-            }
-            let _ = len;
-            let _ = req.respond(Response::from_data(buf).with_header(header("Content-Type", &ctype)));
+            /* streamed through, not buffered: a segment starts reaching the glasses at once */
+            let (_, body) = resp.into_parts();
+            let reader = body.into_with_config().limit(64 << 20).reader();
+            let _ = req.respond(Response::new(StatusCode(200), vec![header("Content-Type", &ctype)], reader, len, None));
         }
         Err(e) => { eprintln!("seg: {e}"); let _ = req.respond(error(502, &e.to_string())); }
     }

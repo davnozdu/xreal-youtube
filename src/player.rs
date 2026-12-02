@@ -6,6 +6,11 @@ pub mod proxy {
     pub fn local_url(url: &str, _len: Option<u64>, _mime: &str) -> String {
         url.to_string()
     }
+    /// the desktop picks an agent per IP family; the service uses the default one
+    #[allow(dead_code)]
+    pub fn agent(_url: &str) -> ureq::Agent {
+        ureq::Agent::new_with_defaults()
+    }
 }
 pub mod shorts_preload {
     pub fn remember_master<A: ?Sized, B: ?Sized, C: ?Sized>(_video: &A, _master: &B, _text: &C) {}
