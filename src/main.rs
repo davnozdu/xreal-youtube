@@ -101,6 +101,74 @@ fn thumb_url(u: &str) -> String {
     if u.is_empty() { String::new() } else { format!("/thumb?u={}", enc(u)) }
 }
 
+// ------------------------------------------------------------------- playback positions (last 50 videos)
+
+mod positions {
+    use parking_lot::Mutex;
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MAX_ENTRIES: usize = 50;
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Entry {
+        position_ms: u64,
+        duration_ms: u64,
+        updated_at: u64,
+    }
+
+    static MAP: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
+
+    fn file_path() -> PathBuf {
+        crate::store::data_dir().join("positions.json")
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    pub fn init() {
+        let map = std::fs::read_to_string(file_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, Entry>>(&s).ok())
+            .unwrap_or_default();
+        *MAP.lock() = Some(map);
+    }
+
+    pub fn get(video_id: &str) -> Option<u64> {
+        let g = MAP.lock();
+        g.as_ref()?.get(video_id).map(|e| e.position_ms).filter(|&ms| ms >= 5_000)
+    }
+
+    pub fn set(video_id: &str, position_ms: u64, duration_ms: u64) {
+        if video_id.is_empty() || video_id.len() > 32 { return; }
+        let mut g = MAP.lock();
+        let map = g.get_or_insert_with(HashMap::new);
+        let finished = duration_ms > 0 && position_ms >= duration_ms.saturating_sub(15_000);
+        if finished || position_ms < 5_000 {
+            if map.remove(video_id).is_none() { return; }
+        } else {
+            map.insert(video_id.to_string(), Entry { position_ms, duration_ms, updated_at: now_secs() });
+            while map.len() > MAX_ENTRIES {
+                if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.updated_at).map(|(k, _)| k.clone()) {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        if let Ok(json) = serde_json::to_string(map) {
+            let p = file_path();
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------- items
 
 fn video_xml(v: &VideoItem, progress: Option<f64>) -> String {
@@ -108,7 +176,9 @@ fn video_xml(v: &VideoItem, progress: Option<f64>) -> String {
     let mut sub = Vec::new();
     if let Some(p) = &v.published_text { sub.push(p.clone()); }
     if let Some(p) = &v.views_text { sub.push(p.clone()); }
-    let offset = progress.map(|s| (s * 1000.0) as u64).unwrap_or(0);
+    let offset = positions::get(&v.id)
+        .or_else(|| progress.map(|s| (s * 1000.0) as u64).filter(|&ms| ms >= 5_000))
+        .unwrap_or(0);
     format!(
         "<Video type=\"video\" ratingKey=\"{}\" title=\"{}\" grandparentTitle=\"{}\" channelId=\"{}\" duration=\"{}\" viewOffset=\"{}\" thumb=\"{}\" summary=\"{}\" live=\"{}\"/>\n",
         esc(&v.id), esc(&v.title), esc(&v.channel_name), esc(v.channel_id.as_deref().unwrap_or("")), dur_ms, offset,
@@ -735,6 +805,14 @@ fn handle(req: Request) {
                 }.map_err(|e| e.to_string())?;
                 page_xml(page, &url)
             }
+            "/:/timeline" => {
+                if let Some(id) = q.get("ratingKey") {
+                    let time_ms = q.get("time").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let dur_ms = q.get("duration").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    positions::set(id, time_ms, dur_ms);
+                }
+                "<MediaContainer size=\"0\"/>\n".into()
+            }
             p if p.starts_with("/play/") => play(&p[6..], q.get("max").and_then(|v| v.parse().ok()).filter(|&v: &u32| (240..=1080).contains(&v)).unwrap_or(1080))?,
             "/thumb" => return Err("binary".into()),
             _ => return Err("not found".into()),
@@ -759,6 +837,7 @@ fn handle(req: Request) {
 
 fn main() {
     store::init();
+    positions::init();
     tx_reaper();
     let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(27200u16);
     let server = Arc::new(Server::http(("0.0.0.0", port)).expect("listen"));
