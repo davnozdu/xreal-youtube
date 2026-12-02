@@ -404,7 +404,7 @@ fn serve_segment(req: Request, u: &str) {
             let _ = len;
             let _ = req.respond(Response::from_data(buf).with_header(header("Content-Type", &ctype)));
         }
-        Err(e) => { let _ = req.respond(error(502, &e.to_string())); }
+        Err(e) => { eprintln!("seg: {e}"); let _ = req.respond(error(502, &e.to_string())); }
     }
 }
 
@@ -440,7 +440,7 @@ fn handle(req: Request) {
     }
     let mpegurl = |body: Result<String, String>| match body {
         Ok(b) => Response::from_data(b.into_bytes()).with_header(header("Content-Type", "application/vnd.apple.mpegurl")),
-        Err(e) => error(502, &e),
+        Err(e) => { eprintln!("{path}: {e}"); error(502, &e) }
     };
     if let Some(key) = path.strip_prefix("/hls/").and_then(|k| k.strip_suffix(".m3u8")) {
         let _ = req.respond(mpegurl(hls_master(key)));
