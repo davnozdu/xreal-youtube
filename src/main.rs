@@ -240,6 +240,48 @@ fn media_token(m: Media) -> String {
     key
 }
 
+/// whether YouTube's HLS has a working H.264 <= 1080p variant and a working audio rendition
+fn hls_usable(master: &str) -> bool {
+    let Ok(mut r) = ureq::get(master).call() else { return false };
+    let Ok(text) = r.body_mut().read_to_string() else { return false };
+    let alive = |u: &str| ureq::get(u).call().map(|r| r.status() == 200).unwrap_or(false);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut avc: Vec<(u32, usize)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if !l.starts_with("#EXT-X-STREAM-INF") || !l.contains("avc1") { continue; }
+        let h: u32 = l.split("RESOLUTION=").nth(1).and_then(|r| r.split(',').next()).and_then(|r| r.split('x').nth(1)).and_then(|v| v.parse().ok()).unwrap_or(0);
+        if h <= 1080 { avc.push((h, i)); }
+    }
+    avc.sort_by(|a, b| b.0.cmp(&a.0));
+    let video = avc.iter().any(|&(_, i)| lines.get(i + 1).is_some_and(|u| alive(u)));
+    let audio = lines.iter().filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO"))
+        .filter_map(|l| l.split("URI=\"").nth(1).and_then(|s| s.split('"').next()))
+        .any(alive);
+    eprintln!("hls check: h264 {} audio {}", video, audio);
+    video && audio
+}
+
+/// yt-dlp's pick for the glasses: H.264 <= 1080p + m4a, else the best <= 1080p video + audio
+fn ytdlp(id: &str) -> Result<(String, Option<String>, bool), String> {
+    let fmt = "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080][vcodec^=avc1]+ba/bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]";
+    let out = std::process::Command::new("yt-dlp")
+        .args(["--no-warnings", "--no-playlist", "-f", fmt, "--print", "%(vcodec)s", "-g"])
+        .arg(format!("https://www.youtube.com/watch?v={id}"))
+        .output().map_err(|e| format!("yt-dlp: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("yt-dlp: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    // --print comes before the URLs: vcodec, then video URL, then audio URL
+    let vcodec = lines.first().copied().unwrap_or("");
+    let urls: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("http")).collect();
+    let video = urls.first().ok_or("yt-dlp: no URL")?.to_string();
+    let audio = urls.get(1).map(|s| s.to_string());
+    eprintln!("yt-dlp {id}: {vcodec}{}", if audio.is_some() { " + audio" } else { "" });
+    Ok((video, audio, vcodec.starts_with("avc1")))
+}
+
 /// what the glasses play: H.264 up to 1080p (their hardware decoder) + AAC
 fn play(id: &str) -> Result<String, String> {
     let info = api::streams::get_streams(id).map_err(|e| e.to_string())?;
@@ -255,6 +297,21 @@ fn play(id: &str) -> Result<String, String> {
         (Some(v), Some(a), _) => (tok(v), tok(a), v.height),
         (_, _, Some(m)) => (tok(m), String::new(), m.height),
         _ => match info.hls_url.as_deref() {
+            Some(hls) if !hls_usable(hls) => {
+                let (v, a, avc) = ytdlp(id)?;
+                if avc {
+                    let tv = media_token(Media { url: v, len: None, mime: "video/mp4".into() });
+                    let ta = a.map(|u| media_token(Media { url: u, len: None, mime: "audio/mp4".into() }));
+                    return Ok(format!("<Play title=\"{}\" channel=\"{}\" video=\"/media/{tv}\" audio=\"{}\" duration=\"{}\"/>\n",
+                                      esc(&info.title), esc(&info.author),
+                                      ta.map(|t| format!("/media/{t}")).unwrap_or_default(), info.length_secs * 1000));
+                }
+                // no H.264 at all: convert on the iGPU from yt-dlp's video + audio
+                let key = media_token(Media { url: v.clone(), len: None, mime: "tx".into() });
+                tx_start(&key, &v, a.as_deref())?;
+                return Ok(format!("<Play title=\"{}\" channel=\"{}\" video=\"/hls/{key}.m3u8\" audio=\"\" duration=\"{}\"/>\n",
+                                  esc(&info.title), esc(&info.author), info.length_secs * 1000));
+            }
             Some(hls) => {
                 let key = media_token(Media { url: hls.to_string(), len: None, mime: "hls".into() });
                 eprintln!("play {id}: HLS via {}", info.source);
@@ -275,7 +332,9 @@ fn play(id: &str) -> Result<String, String> {
 fn serve_media(req: Request, key: &str) {
     let media = MEDIA.lock().as_ref().and_then(|m| m.get(key).map(|(m, _)| m.clone()));
     let Some(m) = media else { let _ = req.respond(error(404, "unknown media")); return };
-    let len = match m.len {
+    let clen = url::Url::parse(&m.url).ok()
+        .and_then(|u| u.query_pairs().find(|(k, _)| k == "clen").and_then(|(_, v)| v.parse::<u64>().ok()));
+    let len = match m.len.or(clen) {
         Some(l) => l,
         None => {
             // HEAD-like probe for the length

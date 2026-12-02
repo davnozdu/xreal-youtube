@@ -12,6 +12,8 @@ FROM debian:trixie-slim
 RUN sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates tzdata \
       ffmpeg intel-media-va-driver-non-free libva-drm2 vainfo \
+      python3 python3-pip nodejs \
+ && pip3 install --no-cache-dir --break-system-packages "yt-dlp[default]" \
  && rm -rf /var/lib/apt/lists/*
 ENV LIBVA_DRIVER_NAME=iHD
 COPY --from=build /src/target/release/xreal-youtube /usr/local/bin/xreal-youtube
