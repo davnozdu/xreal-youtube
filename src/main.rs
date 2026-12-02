@@ -348,23 +348,27 @@ fn hls_master(key: &str) -> Result<String, String> {
         .find(|&i| lines.get(i + 1).is_some_and(|u| { let ok = alive(u); if !ok { eprintln!("hls: variant gone: {}", lines[i]); } ok }))
         .ok_or("no playable variant")?;
     let group = attr(lines[vi], "AUDIO");
+    // the audio rendition: the default one if it answers, else any other of the group that does
+    let mut renditions: Vec<&str> = lines.iter().copied()
+        .filter(|l| l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g)))
+        .collect();
+    renditions.sort_by_key(|l| (attr(l, "DEFAULT").as_deref() != Some("YES")) as u8);
+    let audio_line: Option<&str> = renditions.iter().copied()
+        .find(|l| attr(l, "URI").is_some_and(|u| { let ok = alive(&u); if !ok { eprintln!("hls: audio gone: {}", attr(l, "NAME").unwrap_or_default()); } ok }));
     if !attr(lines[vi], "CODECS").unwrap_or_default().contains("avc1") {
         // VP9 only: convert on the iGPU
-        let audio = lines.iter().find(|l| l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g))
-                                          && attr(l, "DEFAULT").as_deref() == Some("YES"))
-            .or_else(|| lines.iter().find(|l| l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g))))
-            .and_then(|l| attr(l, "URI"));
+        let audio = audio_line.and_then(|l| attr(l, "URI"));
         eprintln!("hls: converting {}", lines[vi]);
         tx_start(key, lines[vi + 1], audio.as_deref())?;
         return tx_playlist(key);
     }
     let mut out = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
-    for l in &lines {
-        if l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g)) {
-            if let Some(uri) = attr(l, "URI") {
-                out += &l.replace(&uri, &format!("{}/hlsp?u={}", prefix(), enc(&uri)));
-                out.push('\n');
-            }
+    if let Some(l) = audio_line {
+        if let Some(uri) = attr(l, "URI") {
+            let line = l.replace(&uri, &format!("{}/hlsp?u={}", prefix(), enc(&uri)))
+                .replace("DEFAULT=NO", "DEFAULT=YES");
+            out += &line;
+            out.push('\n');
         }
     }
     out += lines[vi];
