@@ -318,6 +318,9 @@ fn serve_media(req: Request, key: &str) {
 /// audio rendition only; every playlist and segment goes through this server, so the
 /// glasses never need the address YouTube bound the URLs to.
 fn hls_master(key: &str) -> Result<String, String> {
+    if TX.lock().as_ref().is_some_and(|t| t.key == key) || tx_dir(key).join("index.m3u8").exists() {
+        return tx_playlist(key);
+    }
     let media = MEDIA.lock().as_ref().and_then(|m| m.get(key).map(|(m, _)| m.clone())).ok_or("unknown media")?;
     let text = ureq::get(&media.url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let lines: Vec<&str> = text.lines().collect();
@@ -326,21 +329,35 @@ fn hls_master(key: &str) -> Result<String, String> {
         let rest = &l[i..];
         Some(if let Some(r) = rest.strip_prefix('"') { r.split('"').next()?.to_string() } else { rest.split(',').next()?.to_string() })
     };
-    // pick the variant
-    let mut best: Option<(u32, u32, u64, usize)> = None;
+    // the variants, best first; YouTube sometimes lists one whose playlist answers 404
+    let mut cands: Vec<(u32, u32, u64, usize)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         if !l.starts_with("#EXT-X-STREAM-INF") { continue; }
         let codecs = attr(l, "CODECS").unwrap_or_default();
-        if !codecs.contains("avc1") || !codecs.contains("mp4a.40.2") { continue; }
+        if !codecs.contains("mp4a.40.2") || !(codecs.contains("avc1") || codecs.contains("vp09")) { continue; }
+        let avc = codecs.contains("avc1");
         let h: u32 = attr(l, "RESOLUTION").and_then(|r| r.split('x').nth(1).and_then(|v| v.parse().ok())).unwrap_or(0);
         let fps: u32 = attr(l, "FRAME-RATE").and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32).unwrap_or(30);
         let bw: u64 = attr(l, "BANDWIDTH").and_then(|v| v.parse().ok()).unwrap_or(0);
         if h > 1080 { continue; }
-        let cand = (h, fps.min(60), bw, i);
-        if best.map(|b| (cand.0, cand.1, cand.2) > (b.0, b.1, b.2)).unwrap_or(true) { best = Some(cand); }
+        cands.push((h | if avc { 1 << 16 } else { 0 }, fps.min(60), bw, i));   /* H.264 first: no conversion */
     }
-    let (_, _, _, vi) = best.ok_or("no H.264 variant")?;
+    cands.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+    let alive = |u: &str| ureq::get(u).call().map(|r| r.status() == 200).unwrap_or(false);
+    let vi = cands.iter().map(|c| c.3)
+        .find(|&i| lines.get(i + 1).is_some_and(|u| { let ok = alive(u); if !ok { eprintln!("hls: variant gone: {}", lines[i]); } ok }))
+        .ok_or("no playable variant")?;
     let group = attr(lines[vi], "AUDIO");
+    if !attr(lines[vi], "CODECS").unwrap_or_default().contains("avc1") {
+        // VP9 only: convert on the iGPU
+        let audio = lines.iter().find(|l| l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g))
+                                          && attr(l, "DEFAULT").as_deref() == Some("YES"))
+            .or_else(|| lines.iter().find(|l| l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g))))
+            .and_then(|l| attr(l, "URI"));
+        eprintln!("hls: converting {}", lines[vi]);
+        tx_start(key, lines[vi + 1], audio.as_deref())?;
+        return tx_playlist(key);
+    }
     let mut out = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     for l in &lines {
         if l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g)) {
@@ -356,6 +373,108 @@ fn hls_master(key: &str) -> Result<String, String> {
     out += &format!("{}/hlsp?u={}\n", prefix(), enc(uri));
     eprintln!("hls: {}", lines[vi]);
     Ok(out)
+}
+
+// ------------------------------------------------------------- transcoding
+
+/* Some videos have no working H.264 variant (only VP9): the NAS iGPU converts the best
+ * VP9 <= 1080p variant to H.264 (VAAPI) into an HLS event playlist the glasses play while
+ * it grows. One conversion at a time; it stops when nobody reads it for a minute. */
+struct Tx {
+    key: String,
+    child: std::process::Child,
+    dir: std::path::PathBuf,
+    last: Instant,
+}
+
+static TX: Mutex<Option<Tx>> = Mutex::new(None);
+
+fn tx_dir(key: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join("xyt-tx").join(key)
+}
+
+fn tx_reaper() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let mut g = TX.lock();
+        let idle = g.as_ref().is_some_and(|t| t.last.elapsed() > Duration::from_secs(60));
+        if idle {
+            if let Some(mut t) = g.take() {
+                let _ = t.child.kill();
+                let _ = t.child.wait();
+                let _ = std::fs::remove_dir_all(&t.dir);
+                eprintln!("tx {}: stopped (idle)", t.key);
+            }
+        }
+    });
+}
+
+fn tx_start(key: &str, video: &str, audio: Option<&str>) -> Result<(), String> {
+    let mut g = TX.lock();
+    if g.as_ref().is_some_and(|t| t.key == key) { return Ok(()); }
+    if let Some(mut old) = g.take() {
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+        let _ = std::fs::remove_dir_all(&old.dir);
+    }
+    let dir = tx_dir(key);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dri = std::env::var("DRI").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "warning", "-nostdin",
+              "-hwaccel", "vaapi", "-hwaccel_device", &dri, "-hwaccel_output_format", "vaapi", "-i", video]);
+    if let Some(a) = audio { cmd.args(["-i", a]); }
+    cmd.args(["-map", "0:v:0"]);
+    cmd.args(["-map", if audio.is_some() { "1:a:0" } else { "0:a:0?" }]);
+    cmd.args(["-vf", "scale_vaapi=w=-2:h='min(1080,ih)':format=nv12",
+              "-c:v", "h264_vaapi", "-low_power", "1", "-rc_mode", "VBR", "-b:v", "6M", "-maxrate", "9M",
+              "-g", "50", "-bf", "0", "-profile:v", "high",
+              "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+              "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event",
+              "-hls_segment_filename"]);
+    cmd.arg(dir.join("%05d.ts")).arg(dir.join("index.m3u8"));
+    cmd.stdout(std::process::Stdio::null());
+    let child = cmd.spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+    eprintln!("tx {key}: started (VP9 -> H.264 on the iGPU)");
+    *g = Some(Tx { key: key.into(), child, dir, last: Instant::now() });
+    Ok(())
+}
+
+/// the growing playlist with its segment names routed through /tx; waits for the first
+/// segments on the first call
+fn tx_playlist(key: &str) -> Result<String, String> {
+    let file = tx_dir(key).join("index.m3u8");
+    for _ in 0..60 {
+        {
+            let mut g = TX.lock();
+            if let Some(t) = g.as_mut().filter(|t| t.key == key) {
+                t.last = Instant::now();
+                if let Ok(Some(st)) = t.child.try_wait() {
+                    if !file.exists() { return Err(format!("ffmpeg ended: {st}")); }
+                }
+            } else if !file.exists() {
+                return Err("no conversion".into());
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if text.matches(".ts").count() >= 2 || text.contains("#EXT-X-ENDLIST") {
+                let p = prefix();
+                return Ok(text.lines().map(|l| if !l.is_empty() && !l.starts_with('#') { format!("{p}/tx/{key}/{l}\n") } else { format!("{l}\n") }).collect());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err("conversion too slow".into())
+}
+
+fn serve_tx_segment(req: Request, key: &str, name: &str) {
+    if name.contains('/') || name.contains("..") { let _ = req.respond(error(400, "name")); return; }
+    if let Some(t) = TX.lock().as_mut().filter(|t| t.key == key) { t.last = Instant::now(); }
+    match std::fs::read(tx_dir(key).join(name)) {
+        Ok(b) => { let _ = req.respond(Response::from_data(b).with_header(header("Content-Type", "video/mp2t"))); }
+        Err(_) => { let _ = req.respond(error(404, "segment")); }
+    }
 }
 
 fn absolute(base: &str, u: &str) -> String {
@@ -445,6 +564,12 @@ fn handle(req: Request) {
     if let Some(key) = path.strip_prefix("/hls/").and_then(|k| k.strip_suffix(".m3u8")) {
         let _ = req.respond(mpegurl(hls_master(key)));
         return;
+    }
+    if let Some(rest) = path.strip_prefix("/tx/") {
+        if let Some((key, name)) = rest.split_once('/') {
+            serve_tx_segment(req, key, name);
+            return;
+        }
     }
     if path == "/hlsp" {
         let u = q.get("u").cloned().unwrap_or_default();
@@ -540,6 +665,7 @@ fn handle(req: Request) {
 
 fn main() {
     store::init();
+    tx_reaper();
     let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(27200u16);
     let server = Arc::new(Server::http(("0.0.0.0", port)).expect("listen"));
     eprintln!("xreal-youtube on :{port}, data {}", store::data_dir().display());
