@@ -33,6 +33,8 @@ fn password() -> &'static str {
 }
 
 thread_local! {
+    /// 1080 normally; 720 when the glasses say their video memory is short (DP input on)
+    static MAX_H: std::cell::Cell<u32> = const { std::cell::Cell::new(1080) };
     static PREFIX: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -250,7 +252,7 @@ fn hls_usable(master: &str) -> bool {
     for (i, l) in lines.iter().enumerate() {
         if !l.starts_with("#EXT-X-STREAM-INF") || !l.contains("avc1") { continue; }
         let h: u32 = l.split("RESOLUTION=").nth(1).and_then(|r| r.split(',').next()).and_then(|r| r.split('x').nth(1)).and_then(|v| v.parse().ok()).unwrap_or(0);
-        if h <= 1080 { avc.push((h, i)); }
+        if h <= MAX_H.with(|m| m.get()) { avc.push((h, i)); }
     }
     avc.sort_by(|a, b| b.0.cmp(&a.0));
     let video = avc.iter().any(|&(_, i)| lines.get(i + 1).is_some_and(|u| alive(u)));
@@ -263,9 +265,10 @@ fn hls_usable(master: &str) -> bool {
 
 /// yt-dlp's pick for the glasses: H.264 <= 1080p + m4a, else the best <= 1080p video + audio
 fn ytdlp(id: &str) -> Result<(String, Option<String>, bool), String> {
-    let fmt = "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080][vcodec^=avc1]+ba/bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]";
+    let mh = MAX_H.with(|m| m.get());
+    let fmt = format!("bv*[height<={mh}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={mh}][vcodec^=avc1]+ba/bv*[height<={mh}]+ba[ext=m4a]/bv*[height<={mh}]+ba/b[height<={mh}]");
     let out = std::process::Command::new("yt-dlp")
-        .args(["--no-warnings", "--no-playlist", "-f", fmt, "--print", "%(vcodec)s", "-g"])
+        .args(["--no-warnings", "--no-playlist", "-f", &fmt, "--print", "%(vcodec)s", "-g"])
         .arg(format!("https://www.youtube.com/watch?v={id}"))
         .output().map_err(|e| format!("yt-dlp: {e}"))?;
     if !out.status.success() {
@@ -283,7 +286,8 @@ fn ytdlp(id: &str) -> Result<(String, Option<String>, bool), String> {
 }
 
 /// what the glasses play: H.264 up to 1080p (their hardware decoder) + AAC
-fn play(id: &str) -> Result<String, String> {
+fn play(id: &str, max_h: u32) -> Result<String, String> {
+    MAX_H.with(|m| m.set(max_h));
     let info = api::streams::get_streams(id).map_err(|e| e.to_string())?;
     let video = info.video.iter()
         .filter(|f| api::streams::is_avc(&f.codecs) && f.height <= 1080 && !api::streams::is_hdr_codecs(&f.codecs))
@@ -314,6 +318,7 @@ fn play(id: &str) -> Result<String, String> {
             }
             Some(hls) => {
                 let key = media_token(Media { url: hls.to_string(), len: None, mime: "hls".into() });
+                KEY_MAX.lock().get_or_insert_with(HashMap::new).insert(key.clone(), MAX_H.with(|m| m.get()));
                 eprintln!("play {id}: HLS via {}", info.source);
                 return Ok(format!("<Play title=\"{}\" channel=\"{}\" video=\"/hls/{key}.m3u8\" audio=\"\" duration=\"{}\"/>\n",
                                   esc(&info.title), esc(&info.author), info.length_secs * 1000));
@@ -387,7 +392,10 @@ fn serve_media(req: Request, key: &str) {
 /// YouTube's HLS master for the glasses: the best H.264 variant up to 1080p and its AAC
 /// audio rendition only; every playlist and segment goes through this server, so the
 /// glasses never need the address YouTube bound the URLs to.
+static KEY_MAX: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+
 fn hls_master(key: &str) -> Result<String, String> {
+    if let Some(m) = KEY_MAX.lock().as_ref().and_then(|m| m.get(key).copied()) { MAX_H.with(|x| x.set(m)); }
     if TX.lock().as_ref().is_some_and(|t| t.key == key) || tx_dir(key).join("index.m3u8").exists() {
         return tx_playlist(key);
     }
@@ -409,7 +417,7 @@ fn hls_master(key: &str) -> Result<String, String> {
         let h: u32 = attr(l, "RESOLUTION").and_then(|r| r.split('x').nth(1).and_then(|v| v.parse().ok())).unwrap_or(0);
         let fps: u32 = attr(l, "FRAME-RATE").and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32).unwrap_or(30);
         let bw: u64 = attr(l, "BANDWIDTH").and_then(|v| v.parse().ok()).unwrap_or(0);
-        if h > 1080 { continue; }
+        if h > MAX_H.with(|m| m.get()) { continue; }
         cands.push((h | if avc { 1 << 16 } else { 0 }, fps.min(60), bw, i));   /* H.264 first: no conversion */
     }
     cands.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
@@ -722,7 +730,7 @@ fn handle(req: Request) {
                 }.map_err(|e| e.to_string())?;
                 page_xml(page, &url)
             }
-            p if p.starts_with("/play/") => play(&p[6..])?,
+            p if p.starts_with("/play/") => play(&p[6..], q.get("max").and_then(|v| v.parse().ok()).filter(|&v: &u32| (240..=1080).contains(&v)).unwrap_or(1080))?,
             "/thumb" => return Err("binary".into()),
             _ => return Err("not found".into()),
         })
