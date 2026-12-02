@@ -25,6 +25,11 @@ use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 // ------------------------------------------------------------------ password
 
+fn http() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(ureq::Agent::new_with_defaults)
+}
+
 /* PASSWORD (env): every request must start with /p/<password>; the glasses keep it in the
  * service URL (URL=http://host:27200/p/<password>) and the player's HLS URLs carry it. */
 fn password() -> &'static str {
@@ -209,7 +214,7 @@ fn thumb(u: &str, w: u32, h: u32) -> Result<Vec<u8>, String> {
     if let Ok(b) = std::fs::read(&file) { return Ok(b); }
     let url = if u.starts_with("//") { format!("https:{u}") } else { u.to_string() };
     if !allowed(&url, THUMB_HOSTS) { return Err("not a YouTube image".into()); }
-    let mut resp = ureq::get(&url).call().map_err(|e| e.to_string())?;
+    let mut resp = http().get(&url).call().map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     resp.body_mut().as_reader().take(8 << 20).read_to_end(&mut raw).map_err(|e| e.to_string())?;
     let img = image::load_from_memory(&raw).map_err(|e| e.to_string())?;
@@ -244,9 +249,9 @@ fn media_token(m: Media) -> String {
 
 /// whether YouTube's HLS has a working H.264 <= 1080p variant and a working audio rendition
 fn hls_usable(master: &str) -> bool {
-    let Ok(mut r) = ureq::get(master).call() else { return false };
+    let Ok(mut r) = http().get(master).call() else { return false };
     let Ok(text) = r.body_mut().read_to_string() else { return false };
-    let alive = |u: &str| ureq::get(u).call().map(|r| r.status() == 200).unwrap_or(false);
+    let alive = |u: &str| http().get(u).call().map(|r| r.status() == 200).unwrap_or(false);
     let lines: Vec<&str> = text.lines().collect();
     let mut avc: Vec<(u32, usize)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
@@ -343,7 +348,7 @@ fn serve_media(req: Request, key: &str) {
         Some(l) => l,
         None => {
             // HEAD-like probe for the length
-            match ureq::get(&format!("{}&range=0-0", m.url)).call() {
+            match http().get(&format!("{}&range=0-0", m.url)).call() {
                 Ok(r) => r.headers().get("content-range").and_then(|v| v.to_str().ok())
                     .and_then(|v| v.rsplit('/').next()).and_then(|v| v.parse().ok()).unwrap_or(0),
                 Err(_) => 0,
@@ -375,7 +380,7 @@ fn serve_media(req: Request, key: &str) {
         const STEP: u64 = 4 << 20;
         while pos <= end {
             let to = (pos + STEP - 1).min(end);
-            let ok = ureq::get(&format!("{url}&range={pos}-{to}")).call().ok().and_then(|mut resp| {
+            let ok = http().get(&format!("{url}&range={pos}-{to}")).call().ok().and_then(|mut resp| {
                 let mut reader = resp.body_mut().with_config().limit(STEP + 1024).reader();
                 std::io::copy(&mut reader, &mut w).ok()
             });
@@ -400,7 +405,7 @@ fn hls_master(key: &str) -> Result<String, String> {
         return tx_playlist(key);
     }
     let media = MEDIA.lock().as_ref().and_then(|m| m.get(key).map(|(m, _)| m.clone())).ok_or("unknown media")?;
-    let text = ureq::get(&media.url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let text = http().get(&media.url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let lines: Vec<&str> = text.lines().collect();
     let attr = |l: &str, name: &str| -> Option<String> {
         let i = l.find(&format!("{name}="))? + name.len() + 1;
@@ -421,7 +426,7 @@ fn hls_master(key: &str) -> Result<String, String> {
         cands.push((h | if avc { 1 << 16 } else { 0 }, fps.min(60), bw, i));   /* H.264 first: no conversion */
     }
     cands.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
-    let alive = |u: &str| ureq::get(u).call().map(|r| r.status() == 200).unwrap_or(false);
+    let alive = |u: &str| http().get(u).call().map(|r| r.status() == 200).unwrap_or(false);
     let vi = cands.iter().map(|c| c.3)
         .find(|&i| lines.get(i + 1).is_some_and(|u| { let ok = alive(u); if !ok { eprintln!("hls: variant gone: {}", lines[i]); } ok }))
         .ok_or("no playable variant")?;
@@ -578,7 +583,7 @@ fn absolute(base: &str, u: &str) -> String {
 /// a media playlist with its segments routed through /seg
 fn hls_playlist(u: &str) -> Result<String, String> {
     if !allowed(u, MEDIA_HOSTS) { return Err("not a YouTube playlist".into()); }
-    let text = ureq::get(u).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(16 << 20).read_to_string().map_err(|e| e.to_string())?;
+    let text = http().get(u).call().map_err(|e| e.to_string())?.body_mut().with_config().limit(16 << 20).read_to_string().map_err(|e| e.to_string())?;
     let mut out = String::with_capacity(text.len() * 2);
     for l in text.lines() {
         if l.is_empty() { continue; }
@@ -603,7 +608,7 @@ fn serve_segment(req: Request, u: &str) {
         let _ = req.respond(error(400, "not a YouTube segment"));
         return;
     }
-    match ureq::get(u).call() {
+    match http().get(u).call() {
         Ok(mut resp) => {
             let len = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
             let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
