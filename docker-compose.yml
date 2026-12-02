@@ -4,6 +4,9 @@ services:
     image: ghcr.io/davnozdu/xreal-youtube:latest
     container_name: xreal-youtube
     restart: unless-stopped
+    environment:
+      # every request must start with /p/<PASSWORD> (set it before opening the port to the internet)
+      - PASSWORD=
     ports:
       - "27200:27200"
     volumes:

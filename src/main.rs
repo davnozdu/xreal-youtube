@@ -23,6 +23,23 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
+// ------------------------------------------------------------------ password
+
+/* PASSWORD (env): every request must start with /p/<password>; the glasses keep it in the
+ * service URL (URL=http://host:27200/p/<password>) and the player's HLS URLs carry it. */
+fn password() -> &'static str {
+    static P: OnceLock<String> = OnceLock::new();
+    P.get_or_init(|| std::env::var("PASSWORD").unwrap_or_default())
+}
+
+thread_local! {
+    static PREFIX: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn prefix() -> String {
+    PREFIX.with(|p| p.borrow().clone())
+}
+
 // ------------------------------------------------------------------ helpers
 
 fn esc(s: &str) -> String {
@@ -328,7 +345,7 @@ fn hls_master(key: &str) -> Result<String, String> {
     for l in &lines {
         if l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g)) {
             if let Some(uri) = attr(l, "URI") {
-                out += &l.replace(&uri, &format!("/hlsp?u={}", enc(&uri)));
+                out += &l.replace(&uri, &format!("{}/hlsp?u={}", prefix(), enc(&uri)));
                 out.push('\n');
             }
         }
@@ -336,7 +353,7 @@ fn hls_master(key: &str) -> Result<String, String> {
     out += lines[vi];
     out.push('\n');
     let uri = lines.get(vi + 1).ok_or("variant without URI")?;
-    out += &format!("/hlsp?u={}\n", enc(uri));
+    out += &format!("{}/hlsp?u={}\n", prefix(), enc(uri));
     eprintln!("hls: {}", lines[vi]);
     Ok(out)
 }
@@ -356,12 +373,12 @@ fn hls_playlist(u: &str) -> Result<String, String> {
             if let Some(i) = l.find("URI=\"") {
                 let rest = &l[i + 5..];
                 let uri = rest.split('"').next().unwrap_or("");
-                out += &l.replace(uri, &format!("/seg?u={}", enc(&absolute(u, uri))));
+                out += &l.replace(uri, &format!("{}/seg?u={}", prefix(), enc(&absolute(u, uri))));
             } else {
                 out += l;
             }
         } else {
-            out += &format!("/seg?u={}", enc(&absolute(u, l)));
+            out += &format!("{}/seg?u={}", prefix(), enc(&absolute(u, l)));
         }
         out.push('\n');
     }
@@ -394,7 +411,22 @@ fn serve_segment(req: Request, u: &str) {
 // ------------------------------------------------------------------ server
 
 fn handle(req: Request) {
-    let url = req.url().to_string();
+    let mut url = req.url().to_string();
+    let pw = password();
+    if !pw.is_empty() {
+        let p = format!("/p/{pw}");
+        let ok = url.strip_prefix(&p).filter(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'));
+        match ok {
+            Some(rest) => {
+                url = if rest.is_empty() { "/".into() } else { rest.to_string() };
+                PREFIX.with(|x| *x.borrow_mut() = p);
+            }
+            None => {
+                let _ = req.respond(error(403, "password"));
+                return;
+            }
+        }
+    }
     let path = url.split('?').next().unwrap_or("").to_string();
     let q = query(&url);
     if let Some(key) = path.strip_prefix("/media/") {
