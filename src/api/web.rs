@@ -91,6 +91,33 @@ fn connect(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result
     Ok(name)
 }
 
+/// Loads youtube.com cookies from a standard Netscape `cookies.txt` file (as
+/// exported by Chrome/Firefox/Brave extensions) and connects the web session
+/// so watch history & playback positions sync directly with YouTube.
+pub fn load_cookies_txt(path: &std::path::Path) -> Result<String> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let mut cookies = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
+            continue;
+        }
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 7 { continue; }
+        let domain = cols[0].trim_start_matches('.').to_ascii_lowercase();
+        if domain == "youtube.com" || domain.ends_with(".youtube.com") {
+            let name = cols[5].trim();
+            let val = cols[6].trim();
+            if !name.is_empty() {
+                cookies.insert(name.to_string(), val.to_string());
+            }
+        }
+    }
+    connect(cookies, None)
+}
+
 /// Writes the browser sign-in's youtube.com cookies as a Netscape cookies.txt for
 /// yt-dlp, in the private profile folder under a name of its own. The caller
 /// deletes it when yt-dlp is done. None when the browser sign-in isn't connected.

@@ -110,7 +110,7 @@ mod positions {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    const MAX_ENTRIES: usize = 50;
+    const MAX_ENTRIES: usize = 20;
 
     #[derive(Clone, Serialize, Deserialize)]
     struct Entry {
@@ -165,6 +165,45 @@ mod positions {
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, &p);
             }
+        }
+    }
+}
+
+mod yt_report {
+    use crate::api::web::{self, PlaybackReport};
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ACTIVE: Mutex<Option<(String, PlaybackReport)>> = Mutex::new(None);
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+    pub fn update(video_id: &str, state: &str, time_ms: u64, dur_ms: u64) {
+        if !web::connected() || video_id.is_empty() { return; }
+        let pos = time_ms as f64 / 1000.0;
+        let len = dur_ms as f64 / 1000.0;
+        let mut active = ACTIVE.lock();
+        if state == "stopped" {
+            if active.as_ref().map(|(id, _)| id == video_id).unwrap_or(false) {
+                if let Some((_, rep)) = active.take() {
+                    rep.finish(pos);
+                }
+            }
+            return;
+        }
+        let same = active.as_ref().map(|(id, _)| id == video_id).unwrap_or(false);
+        if !same {
+            if let Some((_, old)) = active.take() {
+                old.abandon();
+            }
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            if let Some(mut rep) = PlaybackReport::new(video_id.to_string(), serial) {
+                rep.start(pos.max(1.0), len);
+                *active = Some((video_id.to_string(), rep));
+            }
+        }
+        if let Some((_, rep)) = active.as_ref() {
+            let playing = state == "playing";
+            rep.progress(pos, playing, !playing);
         }
     }
 }
@@ -809,7 +848,9 @@ fn handle(req: Request) {
                 if let Some(id) = q.get("ratingKey") {
                     let time_ms = q.get("time").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                     let dur_ms = q.get("duration").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let state = q.get("state").map(|s| s.as_str()).unwrap_or("playing");
                     positions::set(id, time_ms, dur_ms);
+                    yt_report::update(id, state, time_ms, dur_ms);
                 }
                 "<MediaContainer size=\"0\"/>\n".into()
             }
@@ -838,6 +879,15 @@ fn handle(req: Request) {
 fn main() {
     store::init();
     positions::init();
+    let cookies_path = store::data_dir().join("cookies.txt");
+    if cookies_path.is_file() {
+        match api::web::load_cookies_txt(&cookies_path) {
+            Ok(name) => eprintln!("xreal-youtube: loaded cookies.txt (account: {name})"),
+            Err(e) => eprintln!("xreal-youtube: cookies.txt failed: {e:#}"),
+        }
+    } else if let Some(name) = api::web::account_name() {
+        eprintln!("xreal-youtube: web session active (account: {name})");
+    }
     tx_reaper();
     let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(27200u16);
     let server = Arc::new(Server::http(("0.0.0.0", port)).expect("listen"));
