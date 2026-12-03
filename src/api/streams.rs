@@ -439,6 +439,7 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
                         mime: "audio/hls".into(),
                         is_audio: true,
                         audio_default: is_orig,
+                        audio_original: is_orig,
                         // the rendition's language code
                         quality_label: lang_code,
                         audio_language: Some(name),
@@ -779,11 +780,25 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
             .and_then(Value::as_str)
             .map(str::to_string),
         audio_default: f.pointer("/audioTrack/audioIsDefault").and_then(Value::as_bool).unwrap_or(true),
+        audio_original: is_original_track(f),
         content_length: f.get("contentLength").and_then(Value::as_str).and_then(|c| c.parse().ok()),
         is_muxed: false,
         mime,
         codecs,
     })
+}
+
+/// Whether an Innertube format is the original-language track rather than one of
+/// YouTube's auto-dubs: the original carries the `.4` audio-track id suffix, and the
+/// dubs are flagged `isAutoDubbed` or labelled "… - dubbed" in any UI language.
+pub fn is_original_track(f: &Value) -> bool {
+    if f.pointer("/audioTrack/id").and_then(Value::as_str).is_some_and(|id| id.ends_with(".4")) {
+        return true;
+    }
+    if f.pointer("/audioTrack/isAutoDubbed").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    f.pointer("/audioTrack/displayName").and_then(Value::as_str).is_some_and(is_original_audio_label)
 }
 
 /// Returns true if an audio track display name marks YouTube's original track
@@ -1192,6 +1207,8 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
             quality_label: if height > 0 { format!("{height}p") } else { String::new() },
             audio_language: s(f, "/language"),
             audio_default: f.get("language_preference").and_then(Value::as_i64).unwrap_or(0) >= 0,
+            // yt-dlp notes the original track as "(original)" and the dubs as "dubbed"
+            audio_original: s(f, "/format_note").is_some_and(|n| n.to_lowercase().contains("(original)")),
             content_length: f.get("filesize").and_then(Value::as_u64),
             is_audio: vcodec == "none",
             is_muxed: vcodec != "none" && acodec != "none",

@@ -206,6 +206,9 @@ pub struct StreamFormat {
     pub quality_label: String,
     pub audio_language: Option<String>,
     pub audio_default: bool,
+    /// YouTube's original-language track (the dubs are marked `dubbed` in their xtags
+    /// and their track id never ends in `.4`)
+    pub audio_original: bool,
     pub content_length: Option<u64>,
     pub is_audio: bool,
     pub is_muxed: bool,

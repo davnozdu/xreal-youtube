@@ -408,7 +408,7 @@ fn play(id: &str, max_h: u32) -> Result<String, String> {
         .max_by_key(|f| ((f.fps <= 30) as u8, f.height, f.fps.min(30), f.bitrate));
     let audio = info.audio.iter()
         .filter(|f| f.codecs.contains("mp4a"))
-        .max_by_key(|f| (f.audio_default as u8, f.bitrate));
+        .max_by_key(|f| (f.audio_original as u8, f.audio_default as u8, f.bitrate));
     let muxed = info.muxed.iter().filter(|f| api::streams::is_avc(&f.codecs)).max_by_key(|f| f.height);
     let tok = |f: &api::types::StreamFormat| media_token(Media { url: f.url.clone(), len: f.content_length, mime: f.mime.clone() });
     let (v, a, h) = match (video, audio, muxed) {
@@ -542,17 +542,33 @@ fn hls_master(key: &str) -> Result<String, String> {
         .find(|&i| lines.get(i + 1).is_some_and(|u| { let ok = alive(u); if !ok { eprintln!("hls: variant gone: {}", lines[i]); } ok }))
         .ok_or("no playable variant")?;
     let group = attr(lines[vi], "AUDIO");
-    // the audio rendition: the default one if it answers, else any other of the group that does
+    /* Audio: the original-language track, never one of YouTube's auto-dubs. The dubs are
+     * listed in no fixed order (the interface language's dub often first) and none of them
+     * is marked DEFAULT, so taking the first rendition that answers gave a dub. The
+     * original is named "… - original", carries the `.4` audio-content id and
+     * `acont=original` in its URI; DEFAULT and then any answering rendition are the
+     * fallbacks for videos that have a single, unlabelled track. */
+    let is_orig = |l: &str| -> bool {
+        api::streams::hls_media_name(l).is_some_and(|n| api::streams::is_original_audio_label(&n))
+            || attr(l, "YT-EXT-AUDIO-CONTENT-ID").is_some_and(|id| id.ends_with(".4"))
+            || l.contains("acont=original")
+            || l.contains("acont%3Doriginal")
+    };
+    let rank = |l: &str| ((!is_orig(l)) as u8, (attr(l, "DEFAULT").as_deref() != Some("YES")) as u8);
     let mut renditions: Vec<&str> = lines.iter().copied()
         .filter(|l| l.starts_with("#EXT-X-MEDIA") && group.as_deref().is_some_and(|g| attr(l, "GROUP-ID").as_deref() == Some(g)))
         .collect();
-    renditions.sort_by_key(|l| (attr(l, "DEFAULT").as_deref() != Some("YES")) as u8);
+    renditions.sort_by_key(|l| rank(l));
     let mut others: Vec<&str> = lines.iter().copied()
         .filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO") && !renditions.contains(l))
         .collect();
-    others.sort_by_key(|l| (attr(l, "DEFAULT").as_deref() != Some("YES")) as u8);
+    others.sort_by_key(|l| rank(l));
     let audio_line: Option<&str> = renditions.iter().chain(others.iter()).copied()
         .find(|l| attr(l, "URI").is_some_and(|u| { let ok = alive(&u); if !ok { eprintln!("hls: audio gone: {} {}", attr(l, "GROUP-ID").unwrap_or_default(), attr(l, "NAME").unwrap_or_default()); } ok }));
+    if let Some(l) = audio_line {
+        eprintln!("hls: audio {} {} ({})", attr(l, "NAME").unwrap_or_default(), attr(l, "LANGUAGE").unwrap_or_default(),
+                  if is_orig(l) { "original" } else if renditions.len() + others.len() == 1 { "only track" } else { "dub" });
+    }
     let vi_fps: u32 = attr(lines[vi], "FRAME-RATE").and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32).unwrap_or(30);
     if !attr(lines[vi], "CODECS").unwrap_or_default().contains("avc1") || vi_fps > 30 {
         // VP9 or >30 fps (e.g. 1080p60 H.264): convert to 1080p30 H.264 on the NAS iGPU
