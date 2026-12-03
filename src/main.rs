@@ -522,7 +522,7 @@ fn hls_master(key: &str) -> Result<String, String> {
         Some(if let Some(r) = rest.strip_prefix('"') { r.split('"').next()?.to_string() } else { rest.split(',').next()?.to_string() })
     };
     // the variants, best first; YouTube sometimes lists one whose playlist answers 404
-    let mut cands: Vec<(u8, u8, u32, u32, u64, usize)> = Vec::new();
+    let mut cands: Vec<(u32, u8, u8, u32, u64, usize)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         if !l.starts_with("#EXT-X-STREAM-INF") { continue; }
         let codecs = attr(l, "CODECS").unwrap_or_default();
@@ -532,8 +532,9 @@ fn hls_master(key: &str) -> Result<String, String> {
         let fps: u32 = attr(l, "FRAME-RATE").and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32).unwrap_or(30);
         let bw: u64 = attr(l, "BANDWIDTH").and_then(|v| v.parse().ok()).unwrap_or(0);
         if h > MAX_H.with(|m| m.get()) { continue; }
-        /* H.264 first (no conversion), then <= 30 fps (fits glasses VDEC ref:3 & frame budget). */
-        cands.push((avc, (fps <= 30) as u8, h, fps.min(30), bw, i));
+        /* Highest resolution first (<= MAX_H), then H.264, then <= 30 fps (so 60fps-only videos
+         * stay 1080p and get hardware-transcoded to 1080p30 on the NAS instead of dropping to 480p). */
+        cands.push((h, avc, (fps <= 30) as u8, fps.min(30), bw, i));
     }
     cands.sort_by(|a, b| (b.0, b.1, b.2, b.3, b.4).cmp(&(a.0, a.1, a.2, a.3, a.4)));
     let alive = |u: &str| http().get(u).call().map(|r| r.status() == 200).unwrap_or(false);
@@ -552,8 +553,9 @@ fn hls_master(key: &str) -> Result<String, String> {
     others.sort_by_key(|l| (attr(l, "DEFAULT").as_deref() != Some("YES")) as u8);
     let audio_line: Option<&str> = renditions.iter().chain(others.iter()).copied()
         .find(|l| attr(l, "URI").is_some_and(|u| { let ok = alive(&u); if !ok { eprintln!("hls: audio gone: {} {}", attr(l, "GROUP-ID").unwrap_or_default(), attr(l, "NAME").unwrap_or_default()); } ok }));
-    if !attr(lines[vi], "CODECS").unwrap_or_default().contains("avc1") {
-        // VP9 only: convert on the iGPU
+    let vi_fps: u32 = attr(lines[vi], "FRAME-RATE").and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32).unwrap_or(30);
+    if !attr(lines[vi], "CODECS").unwrap_or_default().contains("avc1") || vi_fps > 30 {
+        // VP9 or >30 fps (e.g. 1080p60 H.264): convert to 1080p30 H.264 on the NAS iGPU
         let audio = audio_line.and_then(|l| attr(l, "URI"));
         eprintln!("hls: converting {}", lines[vi]);
         tx_start(key, lines[vi + 1], audio.as_deref())?;
@@ -638,7 +640,7 @@ fn tx_start(key: &str, video: &str, audio: Option<&str>) -> Result<(), String> {
     cmd.args(["-map", if audio.is_some() { "1:a:0" } else { "0:a:0?" }]);
     cmd.args(["-vf", "scale_vaapi=w=-2:h='min(1080,ih)':format=nv12",
               "-r", "30",
-              "-c:v", "h264_vaapi", "-low_power", "1", "-rc_mode", "VBR", "-b:v", "6M", "-maxrate", "9M",
+              "-c:v", "h264_vaapi", "-low_power", "1", "-rc_mode", "VBR", "-b:v", "8M", "-maxrate", "12M",
               "-g", "60", "-bf", "0", "-profile:v", "high",
               "-c:a", "aac", "-b:a", "160k", "-ac", "2",
               "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event",
