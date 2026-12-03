@@ -405,7 +405,7 @@ fn play(id: &str, max_h: u32) -> Result<String, String> {
     let info = api::streams::get_streams(id).map_err(|e| e.to_string())?;
     let video = info.video.iter()
         .filter(|f| api::streams::is_avc(&f.codecs) && f.height <= 1080 && !api::streams::is_hdr_codecs(&f.codecs))
-        .max_by_key(|f| (f.height, f.fps.min(30), f.bitrate));
+        .max_by_key(|f| ((f.fps <= 30) as u8, f.height, f.fps.min(30), f.bitrate));
     let audio = info.audio.iter()
         .filter(|f| f.codecs.contains("mp4a"))
         .max_by_key(|f| (f.audio_default as u8, f.bitrate));
@@ -522,21 +522,22 @@ fn hls_master(key: &str) -> Result<String, String> {
         Some(if let Some(r) = rest.strip_prefix('"') { r.split('"').next()?.to_string() } else { rest.split(',').next()?.to_string() })
     };
     // the variants, best first; YouTube sometimes lists one whose playlist answers 404
-    let mut cands: Vec<(u32, u32, u64, usize)> = Vec::new();
+    let mut cands: Vec<(u8, u8, u32, u32, u64, usize)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         if !l.starts_with("#EXT-X-STREAM-INF") { continue; }
         let codecs = attr(l, "CODECS").unwrap_or_default();
         if !codecs.contains("mp4a.40.2") || !(codecs.contains("avc1") || codecs.contains("vp09")) { continue; }
-        let avc = codecs.contains("avc1");
+        let avc = codecs.contains("avc1") as u8;
         let h: u32 = attr(l, "RESOLUTION").and_then(|r| r.split('x').nth(1).and_then(|v| v.parse().ok())).unwrap_or(0);
         let fps: u32 = attr(l, "FRAME-RATE").and_then(|v| v.parse::<f32>().ok()).map(|v| v as u32).unwrap_or(30);
         let bw: u64 = attr(l, "BANDWIDTH").and_then(|v| v.parse().ok()).unwrap_or(0);
         if h > MAX_H.with(|m| m.get()) { continue; }
-        cands.push((h | if avc { 1 << 16 } else { 0 }, fps.min(60), bw, i));   /* H.264 first: no conversion */
+        /* H.264 first (no conversion), then <= 30 fps (fits glasses VDEC ref:3 & frame budget). */
+        cands.push((avc, (fps <= 30) as u8, h, fps.min(30), bw, i));
     }
-    cands.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+    cands.sort_by(|a, b| (b.0, b.1, b.2, b.3, b.4).cmp(&(a.0, a.1, a.2, a.3, a.4)));
     let alive = |u: &str| http().get(u).call().map(|r| r.status() == 200).unwrap_or(false);
-    let vi = cands.iter().map(|c| c.3)
+    let vi = cands.iter().map(|c| c.5)
         .find(|&i| lines.get(i + 1).is_some_and(|u| { let ok = alive(u); if !ok { eprintln!("hls: variant gone: {}", lines[i]); } ok }))
         .ok_or("no playable variant")?;
     let group = attr(lines[vi], "AUDIO");
@@ -636,8 +637,9 @@ fn tx_start(key: &str, video: &str, audio: Option<&str>) -> Result<(), String> {
     cmd.args(["-map", "0:v:0"]);
     cmd.args(["-map", if audio.is_some() { "1:a:0" } else { "0:a:0?" }]);
     cmd.args(["-vf", "scale_vaapi=w=-2:h='min(1080,ih)':format=nv12",
+              "-r", "30",
               "-c:v", "h264_vaapi", "-low_power", "1", "-rc_mode", "VBR", "-b:v", "6M", "-maxrate", "9M",
-              "-g", "50", "-bf", "0", "-profile:v", "high",
+              "-g", "60", "-bf", "0", "-profile:v", "high",
               "-c:a", "aac", "-b:a", "160k", "-ac", "2",
               "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event",
               "-hls_segment_filename"]);
