@@ -405,14 +405,16 @@ static SPONSORS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(
 fn sponsor_xml(id: &str) -> String {
     let settings = store::settings_snapshot();
     if !settings.sponsorblock { return String::new(); }
-    let key = format!("{id}|{}|{:?}|{}", settings.sponsorblock_server, settings.sb_actions, settings.sb_min_duration);
+    let key = format!("max-skip-v1|{id}|{}|{}", settings.sponsorblock_server, settings.sb_min_duration);
     {
         let mut g = SPONSORS.lock();
         let cache = g.get_or_insert_with(HashMap::new);
         cache.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
         if let Some((xml, _)) = cache.get(&key) { return xml.clone(); }
     }
-    let categories = settings.sb_actions.iter().filter(|(_, a)| a.as_str() == "skip").map(|(c, _)| c.clone()).collect::<Vec<_>>();
+    // Glasses preset: keep previews/recaps and all actual content.
+    let categories = ["sponsor", "selfpromo", "interaction", "intro", "outro", "filler", "music_offtopic", "hook"]
+        .into_iter().map(str::to_string).collect::<Vec<_>>();
     let segments = match api::services::sponsor_segments(id, &settings.sponsorblock_server, &categories) {
         Ok(s) => s,
         Err(e) => { eprintln!("SponsorBlock {id}: {e:#}"); return String::new(); }
