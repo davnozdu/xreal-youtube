@@ -506,6 +506,45 @@ fn play(id: &str, max_h: u32) -> Result<String, String> {
     ))
 }
 
+// Bounded RAM cache on the YouTube service; never writes video bytes to flash.
+const VIDEO_RAM_LIMIT: usize = 100 * 1024 * 1024;
+static VIDEO_RAM: Mutex<Option<HashMap<String, (Arc<Vec<u8>>, Instant)>>> = Mutex::new(None);
+
+fn ram_get(key: &str) -> Option<Arc<Vec<u8>>> {
+    let mut guard = VIDEO_RAM.lock();
+    let cache = guard.get_or_insert_with(HashMap::new);
+    cache.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1800));
+    let (data, at) = cache.get_mut(key)?;
+    *at = Instant::now();
+    Some(data.clone())
+}
+
+fn ram_put(key: String, data: Vec<u8>) {
+    if data.is_empty() || data.len() > 8 * 1024 * 1024 { return; }
+    let mut guard = VIDEO_RAM.lock();
+    let cache = guard.get_or_insert_with(HashMap::new);
+    cache.remove(&key);
+    while cache.values().map(|(data, _)| data.len()).sum::<usize>() + data.len() > VIDEO_RAM_LIMIT {
+        let oldest = cache.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
+        if let Some(oldest) = oldest { cache.remove(&oldest); } else { break; }
+    }
+    cache.insert(key, (Arc::new(data), Instant::now()));
+}
+
+struct RamReader<R> { inner: R, key: Option<String>, bytes: Vec<u8> }
+impl<R: Read> Read for RamReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if n == 0 {
+            if let Some(key) = self.key.take() { ram_put(key, std::mem::take(&mut self.bytes)); }
+        } else if self.key.is_some() {
+            if self.bytes.len() + n <= 8 * 1024 * 1024 { self.bytes.extend_from_slice(&out[..n]); }
+            else { self.key = None; self.bytes = Vec::new(); }
+        }
+        Ok(n)
+    }
+}
+
 /// googlevideo answers fast only for bounded ranges: fetch in 4 MiB steps
 fn serve_media(req: Request, key: &str) {
     let media = MEDIA.lock().as_ref().and_then(|m| m.get(key).map(|(m, _)| m.clone()));
@@ -548,10 +587,16 @@ fn serve_media(req: Request, key: &str) {
         const STEP: u64 = 4 << 20;
         while pos <= end {
             let to = (pos + STEP - 1).min(end);
-            let ok = http().get(&format!("{url}&range={pos}-{to}")).call().ok().and_then(|mut resp| {
-                let mut reader = resp.body_mut().with_config().limit(STEP + 1024).reader();
-                std::io::copy(&mut reader, &mut w).ok()
-            });
+            let cache_key = format!("{url}&range={pos}-{to}");
+            let ok = if let Some(bytes) = ram_get(&cache_key) {
+                w.write_all(&bytes).ok().map(|_| bytes.len() as u64)
+            } else {
+                http().get(&cache_key).call().ok().and_then(|mut resp| {
+                    let source = resp.body_mut().with_config().limit(STEP + 1024).reader();
+                    let mut reader = RamReader { inner: source, key: Some(cache_key.clone()), bytes: Vec::new() };
+                    std::io::copy(&mut reader, &mut w).ok()
+                })
+            };
             match ok {
                 Some(n) if n > 0 => pos += n,
                 _ => break,
@@ -796,13 +841,19 @@ fn serve_segment(req: Request, u: &str) {
         let _ = req.respond(error(400, "not a YouTube segment"));
         return;
     }
+    if let Some(bytes) = ram_get(u) {
+        let len = bytes.len();
+        let _ = req.respond(Response::new(StatusCode(200), vec![header("Content-Type", "application/octet-stream")], std::io::Cursor::new((*bytes).clone()), Some(len), None));
+        return;
+    }
     match http().get(u).call() {
         Ok(mut resp) => {
             let len = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
             let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
             /* streamed through, not buffered: a segment starts reaching the glasses at once */
             let (_, body) = resp.into_parts();
-            let reader = body.into_with_config().limit(64 << 20).reader();
+            let source = body.into_with_config().limit(64 << 20).reader();
+            let reader = RamReader { inner: source, key: Some(u.to_string()), bytes: Vec::new() };
             let _ = req.respond(Response::new(StatusCode(200), vec![header("Content-Type", &ctype)], reader, len, None));
         }
         Err(e) => { eprintln!("seg: {e}"); let _ = req.respond(error(502, &e.to_string())); }
