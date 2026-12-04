@@ -274,18 +274,6 @@ fn container(items: &str, count: usize, next: Option<String>, path: &str) -> Str
 }
 
 fn page_xml(page: api::types::Page, path: &str) -> String {
-    /* The glasses do not have a hover event, so warm the first visible grid
-     * page while the user is browsing. prefetch() bounds this to two workers. */
-    let mut warmed = 0;
-    for item in &page.items {
-        if let Item::Video(v) = item {
-            if !v.is_short && !v.is_live && !v.is_upcoming {
-                api::streams::prefetch(&v.id);
-                warmed += 1;
-                if warmed == 4 { break; }
-            }
-        }
-    }
     let items: String = page.items.iter().filter(|i| !matches!(i, Item::Video(v) if v.is_short)).map(item_xml).collect();
     container(&items, page.items.len(), page.continuation, path)
 }
@@ -409,6 +397,47 @@ fn ytdlp(id: &str) -> Result<(String, Option<String>, bool), String> {
     let audio = urls.get(1).map(|s| s.to_string());
     eprintln!("yt-dlp {id}: {vcodec}{}", if audio.is_some() { " + audio" } else { "" });
     Ok((video, audio, vcodec.starts_with("avc1")))
+}
+
+// SponsorBlock runs beside stream resolution and never blocks playback on a slow server.
+static SPONSORS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
+
+fn sponsor_xml(id: &str) -> String {
+    let settings = store::settings_snapshot();
+    if !settings.sponsorblock { return String::new(); }
+    let key = format!("{id}|{}|{:?}|{}", settings.sponsorblock_server, settings.sb_actions, settings.sb_min_duration);
+    {
+        let mut g = SPONSORS.lock();
+        let cache = g.get_or_insert_with(HashMap::new);
+        cache.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
+        if let Some((xml, _)) = cache.get(&key) { return xml.clone(); }
+    }
+    let categories = settings.sb_actions.iter().filter(|(_, a)| a.as_str() == "skip").map(|(c, _)| c.clone()).collect::<Vec<_>>();
+    let segments = match api::services::sponsor_segments(id, &settings.sponsorblock_server, &categories) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("SponsorBlock {id}: {e:#}"); return String::new(); }
+    };
+    let mut xml = String::new();
+    for seg in segments {
+        if seg.action != "skip" || !seg.start.is_finite() || !seg.end.is_finite() || seg.start < 0.0 ||
+            seg.end <= seg.start || seg.end - seg.start < settings.sb_min_duration { continue; }
+        xml += &format!("<Skip start=\"{}\" end=\"{}\" category=\"{}\"/>\n",
+                        (seg.start * 1000.0) as u64, (seg.end * 1000.0) as u64, esc(&seg.category));
+    }
+    let mut g = SPONSORS.lock();
+    let cache = g.get_or_insert_with(HashMap::new);
+    if cache.len() >= 128 { cache.clear(); }
+    cache.insert(key, (xml.clone(), Instant::now()));
+    xml
+}
+
+fn play_with_sponsors(id: &str, max_h: u32) -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = id.to_string();
+    std::thread::spawn(move || { let _ = tx.send(sponsor_xml(&owned)); });
+    let mut xml = play(id, max_h)?;
+    if let Ok(segments) = rx.recv_timeout(Duration::from_millis(200)) { xml += &segments; }
+    Ok(format!("<MediaContainer>{xml}</MediaContainer>"))
 }
 
 /// what the glasses play: H.264 up to 1080p (their hardware decoder) + AAC
@@ -886,7 +915,17 @@ fn handle(req: Request) {
                 }
                 "<MediaContainer size=\"0\"/>\n".into()
             }
-            p if p.starts_with("/play/") => play(&p[6..], q.get("max").and_then(|v| v.parse().ok()).filter(|&v: &u32| (240..=1080).contains(&v)).unwrap_or(1080))?,
+            p if p.starts_with("/prepare/") => {
+                let id = &p[9..];
+                if id.len() != 11 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+                    return Err("invalid video id".into());
+                }
+                api::streams::prefetch(id);
+                let owned = id.to_string();
+                std::thread::spawn(move || { sponsor_xml(&owned); });
+                "<Prepared/>\n".into()
+            }
+            p if p.starts_with("/play/") => play_with_sponsors(&p[6..], q.get("max").and_then(|v| v.parse().ok()).filter(|&v: &u32| (240..=1080).contains(&v)).unwrap_or(1080))?,
             "/thumb" => return Err("binary".into()),
             _ => return Err("not found".into()),
         })
