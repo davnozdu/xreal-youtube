@@ -53,6 +53,7 @@ pub struct Settings {
     pub seek_step: f64,
     // SponsorBlock / DeArrow / RYD
     pub sponsorblock: bool,
+    pub glasses_sb_actions: HashMap<String, bool>,
     pub sponsorblock_server: String,
     /// category -> "skip" | "ask" | "show" | "off"
     pub sb_actions: HashMap<String, String>,
@@ -202,6 +203,7 @@ impl Default for Settings {
             loop_video: false,
             seek_step: 5.0,
             sponsorblock: true,
+            glasses_sb_actions: ["sponsor", "selfpromo", "interaction", "intro", "outro", "filler", "hook"].into_iter().map(|c| (c.to_string(), true)).collect(),
             sponsorblock_server: "https://sponsor.ajay.app".into(),
             sb_actions: sb,
             sb_min_duration: 0.0,

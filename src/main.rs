@@ -402,10 +402,27 @@ fn ytdlp(id: &str) -> Result<(String, Option<String>, bool), String> {
 // SponsorBlock runs beside stream resolution and never blocks playback on a slow server.
 static SPONSORS: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
 
+const SB_OPTIONS: &[(&str, &str)] = &[
+    ("sponsor", "Реклама"), ("selfpromo", "Самореклама"), ("interaction", "Просьбы подписаться"),
+    ("intro", "Заставки"), ("outro", "Концовки"), ("filler", "Заполнители"),
+    ("hook", "Вступительные зацепки"), ("preview", "Пересказы и анонсы"), ("music_offtopic", "Посторонняя музыка"),
+];
+
+fn sponsor_settings() -> String {
+    let settings = store::settings_snapshot();
+    let mut xml = format!("<MediaContainer size=\"{}\">", SB_OPTIONS.len() + 1);
+    xml += &format!("<Directory title=\"SponsorBlock: {}\" key=\"/settings/toggle?category=enabled\"/>", if settings.sponsorblock { "ВКЛ" } else { "ВЫКЛ" });
+    for (category, title) in SB_OPTIONS {
+        let enabled = settings.glasses_sb_actions.get(*category).copied().unwrap_or(false);
+        xml += &format!("<Directory title=\"{} {}\" summary=\"Автоматический пропуск\" key=\"/settings/toggle?category={}\"/>", if enabled { "[ВКЛ]" } else { "[ВЫКЛ]" }, title, category);
+    }
+    xml + "</MediaContainer>"
+}
+
 fn sponsor_xml(id: &str) -> String {
     let settings = store::settings_snapshot();
     if !settings.sponsorblock { return String::new(); }
-    let key = format!("max-skip-v2|{id}|{}|{}", settings.sponsorblock_server, settings.sb_min_duration);
+    let key = format!("{id}|{}|{:?}|{}", settings.sponsorblock_server, settings.glasses_sb_actions, settings.sb_min_duration);
     {
         let mut g = SPONSORS.lock();
         let cache = g.get_or_insert_with(HashMap::new);
@@ -413,8 +430,7 @@ fn sponsor_xml(id: &str) -> String {
         if let Some((xml, _)) = cache.get(&key) { return xml.clone(); }
     }
     // Glasses preset: keep previews/recaps and all actual content.
-    let categories = ["sponsor", "selfpromo", "interaction", "intro", "outro", "filler", "hook"]
-        .into_iter().map(str::to_string).collect::<Vec<_>>();
+    let categories = settings.glasses_sb_actions.iter().filter(|(_, enabled)| **enabled).map(|(c, _)| c.clone()).collect::<Vec<_>>();
     let segments = match api::services::sponsor_segments(id, &settings.sponsorblock_server, &categories) {
         Ok(s) => s,
         Err(e) => { eprintln!("SponsorBlock {id}: {e:#}"); return String::new(); }
@@ -858,13 +874,23 @@ fn handle(req: Request) {
                 if api::auth::signed_in() {
                     for (title, key) in [("Home", "/home"), ("Subscriptions", "/subscriptions"), ("Liked", "/playlist?id=LL"),
                                          ("Music", "/music"), ("History", "/history"), ("Playlists", "/playlists"),
-                                         ("Channels", "/channels")] {
+                                         ("Channels", "/channels"), ("Настройки", "/settings")] {
                         t += &format!("<Directory title=\"{title}\" key=\"{key}\"/>\n");
                     }
                 } else {
                     t += "<Directory title=\"Trending\" key=\"/search?q=trending\"/>\n";
                 }
                 format!("<MediaContainer>\n{t}</MediaContainer>\n")
+            }
+            "/settings" => sponsor_settings(),
+            "/settings/toggle" => {
+                let category = q.get("category").ok_or("category")?;
+                if category != "enabled" && !SB_OPTIONS.iter().any(|(c, _)| *c == category) { return Err("category".into()); }
+                store::update_settings(|s| {
+                    if category == "enabled" { s.sponsorblock = !s.sponsorblock; }
+                    else { let entry = s.glasses_sb_actions.entry(category.clone()).or_insert(false); *entry = !*entry; }
+                });
+                sponsor_settings()
             }
             "/home" => page_xml(match &next { Some(t) => api::auth::browse_continue(t), None => api::auth::home() }.map_err(|e| e.to_string())?, &url),
             "/music" => page_xml(match &next { Some(t) => api::auth::music_continue(t), None => api::auth::music() }.map_err(|e| e.to_string())?, &url),
