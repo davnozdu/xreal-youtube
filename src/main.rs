@@ -274,6 +274,18 @@ fn container(items: &str, count: usize, next: Option<String>, path: &str) -> Str
 }
 
 fn page_xml(page: api::types::Page, path: &str) -> String {
+    /* The glasses do not have a hover event, so warm the first visible grid
+     * page while the user is browsing. prefetch() bounds this to two workers. */
+    let mut warmed = 0;
+    for item in &page.items {
+        if let Item::Video(v) = item {
+            if !v.is_short && !v.is_live && !v.is_upcoming {
+                api::streams::prefetch(&v.id);
+                warmed += 1;
+                if warmed == 4 { break; }
+            }
+        }
+    }
     let items: String = page.items.iter().filter(|i| !matches!(i, Item::Video(v) if v.is_short)).map(item_xml).collect();
     container(&items, page.items.len(), page.continuation, path)
 }

@@ -6,6 +6,8 @@ use super::types::*;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::process::Command;
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex as StdMutex, OnceLock};
 use url::Url;
 
 const VR_VERSION: &str = "1.65.10";
@@ -18,28 +20,65 @@ const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U
 /// while the fast Innertube call contributes storyboards and captions.
 pub fn get_streams(video_id: &str) -> Result<StreamInfo> {
     if let Some(info) = cache_get(video_id) {
+        eprintln!("[streams] {video_id}: cache hit");
         return Ok(info);
     }
     // join an in-flight prefetch for the same video instead of starting another
     let lock = inflight_lock(video_id);
     let _g = lock.lock();
     if let Some(info) = cache_get(video_id) {
+        eprintln!("[streams] {video_id}: cache hit after wait");
         return Ok(info);
     }
+    let started = std::time::Instant::now();
+    eprintln!("[streams] {video_id}: resolving (cache miss)");
     let info = resolve(video_id)?;
     cache_put(video_id, &info);
+    eprintln!("[streams] {video_id}: resolved in {:?} via {}", started.elapsed(), info.source);
     Ok(info)
 }
 
-/// Starts resolving streams in the background (e.g. when hovering a thumbnail).
+type PrefetchQueue = (StdMutex<VecDeque<String>>, Condvar);
+
+fn prefetch_queue() -> &'static PrefetchQueue {
+    static Q: OnceLock<PrefetchQueue> = OnceLock::new();
+    Q.get_or_init(|| (StdMutex::new(VecDeque::new()), Condvar::new()))
+}
+
+fn start_prefetch_workers() {
+    static START: OnceLock<()> = OnceLock::new();
+    START.get_or_init(|| {
+        for n in 0..2 {
+            let _ = std::thread::Builder::new()
+                .name(format!("yt-prefetch-{n}"))
+                .spawn(|| loop {
+                    let (lock, wake) = prefetch_queue();
+                    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while queue.is_empty() {
+                        queue = wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let id = queue.pop_front().unwrap();
+                    drop(queue);
+                    if let Err(e) = get_streams(&id) {
+                        eprintln!("[streams] prefetch {id} failed: {e:#}");
+                    }
+                });
+        }
+    });
+}
+
+/// Warms a stream in the background. The queue is bounded and uses two workers.
 pub fn prefetch(video_id: &str) {
-    if cache_get(video_id).is_some() {
+    if video_id.is_empty() || cache_get(video_id).is_some() {
         return;
     }
-    let id = video_id.to_string();
-    std::thread::spawn(move || {
-        let _ = get_streams(&id);
-    });
+    start_prefetch_workers();
+    let (lock, wake) = prefetch_queue();
+    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() < 12 && !queue.iter().any(|id| id == video_id) {
+        queue.push_back(video_id.to_string());
+        wake.notify_one();
+    }
 }
 
 /// Prefetches after the pointer rests on a thumbnail for a moment.
@@ -366,7 +405,21 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     };
     let has_hls = |r: &Value| r.pointer("/streamingData/hlsManifestUrl").is_some();
     let r = if c.visitor {
-        call(&visitor_data().unwrap_or_default())?
+        /* Visitor ID lookup and the anonymous player request are independent on a
+         * cold start. Request them together; use the visitor-bound response only
+         * when YouTube refuses or omits the HLS manifest without one. */
+        let visitor = std::thread::spawn(visitor_data);
+        let without_visitor = call("");
+        if without_visitor.as_ref().is_ok_and(|r| has_hls(r)) {
+            without_visitor?
+        } else {
+            let vd = visitor.join().unwrap_or(None).unwrap_or_default();
+            if vd.is_empty() {
+                without_visitor?
+            } else {
+                call(&vd)?
+            }
+        }
     } else {
         // the kept visitor first, then fresh ones (each new request is a new visitor)
         let mut last = None;
