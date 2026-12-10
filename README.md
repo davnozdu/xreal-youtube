@@ -1,5 +1,7 @@
 # XREAL YouTube
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 YouTube для очков XREAL One Pro без браузера и без Android: маленький сервис в Docker
 на NAS, очки рисуют свой интерфейс на кнопках (как клиент Plex, [xreal-plex](https://github.com/davnozdu/xreal-plex)).
 
@@ -37,3 +39,13 @@ YouTube для очков XREAL One Pro без браузера и без Androi
 (MIT, © его автор, см. `LICENSE.streamtube`, коммит в `src/api/UPSTREAM`); UI-части заменены
 заглушками (`src/player.rs`, `src/links.rs`, `src/feed.rs`, `src/downloads.rs`). Сервер для очков —
 `src/main.rs`.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
